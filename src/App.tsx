@@ -134,6 +134,12 @@ function ReaderWorkspace() {
     [currentBook, currentChapterId]
   );
 
+  const currentPositionRef = useRef<{ bookId?: string; chapterId?: string }>({});
+  currentPositionRef.current = {
+    bookId: currentBook?.id,
+    chapterId: currentChapter?.id,
+  };
+
   // Repair stale book/chapter IDs (e.g., after deleting a custom book) once the full library is loaded
   useEffect(() => {
     if (!store.booksLoaded || !currentBook || !currentChapter) return;
@@ -183,12 +189,25 @@ function ReaderWorkspace() {
   }, [store.allBooks, store.entityMarks.length]);
 
   const handleSelectChapter = useCallback((bookId: string, chapterId: string) => {
+    const prevPos = currentPositionRef.current;
+    const isSwitchingBook = Boolean(prevPos.bookId && prevPos.bookId !== bookId && prevPos.chapterId);
     userChangedPositionRef.current = true;
     setCurrentBookId(bookId);
     setCurrentChapterId(chapterId);
     setMindMapBookId(bookId);
-    setLastChapterByBook((prev) => ({ ...prev, [bookId]: chapterId }));
-    updateSavedReadingPosition({ bookId, chapterId, mindMapBookId: bookId });
+    setLastChapterByBook((prev) => ({
+      ...prev,
+      ...(isSwitchingBook ? { [prevPos.bookId!]: prevPos.chapterId! } : {}),
+      [bookId]: chapterId,
+    }));
+    updateSavedReadingPosition({
+      bookId,
+      chapterId,
+      mindMapBookId: bookId,
+      ...(isSwitchingBook
+        ? { previousBookId: prevPos.bookId, previousChapterId: prevPos.chapterId }
+        : {}),
+    });
     setFocusedParagraphId(null);
     setFocusedAnnotationId(null);
     setFocusedEntityTarget(null);
@@ -205,12 +224,25 @@ function ReaderWorkspace() {
       annotationId?: string,
       entityTarget?: { id: string; name: string; category: EntityCategory }
     ) => {
+      const prevPos = currentPositionRef.current;
+      const isSwitchingBook = Boolean(prevPos.bookId && prevPos.bookId !== bookId && prevPos.chapterId);
       userChangedPositionRef.current = true;
       setCurrentBookId(bookId);
       setCurrentChapterId(chapterId);
       setMindMapBookId(bookId);
-      setLastChapterByBook((prev) => ({ ...prev, [bookId]: chapterId }));
-      updateSavedReadingPosition({ bookId, chapterId, mindMapBookId: bookId });
+      setLastChapterByBook((prev) => ({
+        ...prev,
+        ...(isSwitchingBook ? { [prevPos.bookId!]: prevPos.chapterId! } : {}),
+        [bookId]: chapterId,
+      }));
+      updateSavedReadingPosition({
+        bookId,
+        chapterId,
+        mindMapBookId: bookId,
+        ...(isSwitchingBook
+          ? { previousBookId: prevPos.bookId, previousChapterId: prevPos.chapterId }
+          : {}),
+      });
       setFocusedParagraphId(paragraphId);
       setFocusedAnnotationId(annotationId || null);
       setFocusedEntityTarget(entityTarget || null);
@@ -592,6 +624,7 @@ function ReaderWorkspace() {
                 books={store.allBooks}
                 currentBookId={currentBook.id}
                 currentChapterId={currentChapter.id}
+                lastChapterByBook={lastChapterByBook}
                 onSelectChapter={handleSelectChapter}
                 onOpenBookshelf={() => setActiveTab('bookshelf')}
                 annotationCountsByChapter={annotationCountsByChapter}

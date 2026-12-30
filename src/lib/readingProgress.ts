@@ -115,11 +115,15 @@ function getOrInitState() {
       typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
         ? parsed.updatedAt
         : 0;
+    const lastChapterByBook = sanitizeChapterMap(parsed.lastChapterByBook);
+    if (lastBookId && lastChapterId && !lastChapterByBook[lastBookId]) {
+      lastChapterByBook[lastBookId] = lastChapterId;
+    }
     currentState = {
       lastBookId,
       lastChapterId,
       mindMapBookId,
-      lastChapterByBook: sanitizeChapterMap(parsed.lastChapterByBook),
+      lastChapterByBook,
       updatedAt,
     };
   } catch {
@@ -231,9 +235,23 @@ export function updateSavedReadingPosition(patch: {
   bookId?: string;
   chapterId?: string;
   mindMapBookId?: string;
+  previousBookId?: string;
+  previousChapterId?: string;
 }): void {
   const state = getOrInitState();
   let changed = false;
+  if (
+    patch.previousBookId &&
+    patch.previousChapterId &&
+    patch.previousBookId !== patch.bookId &&
+    state.lastChapterByBook[patch.previousBookId] !== patch.previousChapterId
+  ) {
+    state.lastChapterByBook = {
+      ...state.lastChapterByBook,
+      [patch.previousBookId]: patch.previousChapterId,
+    };
+    changed = true;
+  }
   if (patch.bookId && patch.bookId !== state.lastBookId) {
     state.lastBookId = patch.bookId;
     changed = true;

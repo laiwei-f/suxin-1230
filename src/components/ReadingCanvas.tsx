@@ -1225,9 +1225,15 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
 
     const anchor = getSavedScrollAnchor(scrollKey);
     if (!anchor || anchor.top <= 0) {
-      isRestoringScrollRef.current = false;
+      isRestoringScrollRef.current = true;
       el.scrollTop = 0;
-      return;
+      const resetRaf = requestAnimationFrame(() => {
+        isRestoringScrollRef.current = false;
+      });
+      return () => {
+        cancelAnimationFrame(resetRaf);
+        isRestoringScrollRef.current = false;
+      };
     }
 
     isRestoringScrollRef.current = true;
@@ -1294,6 +1300,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
       }
       if (lastLiveScrollRef.current && lastLiveScrollRef.current.key === key) {
         setSavedScrollAnchor(key, lastLiveScrollRef.current.anchor);
+        lastLiveScrollRef.current = null;
       } else if (
         containerRef.current &&
         containerRef.current.isConnected &&

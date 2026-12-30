@@ -11,6 +11,7 @@ interface TocSidebarProps {
   books: BookData[];
   currentBookId: string;
   currentChapterId: string;
+  lastChapterByBook?: Record<string, string>;
   onSelectChapter: (bookId: string, chapterId: string) => void;
   onOpenBookshelf: () => void;
   annotationCountsByChapter: Record<string, number>;
@@ -135,6 +136,7 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
   books,
   currentBookId,
   currentChapterId,
+  lastChapterByBook,
   onSelectChapter,
   onOpenBookshelf,
   annotationCountsByChapter,
@@ -481,8 +483,13 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
             value={activeBook?.id || ''}
             onChange={(e) => {
               const target = books.find((b) => b.id === e.target.value);
-              if (target?.chapters[0]) {
-                onSelectChapter(target.id, target.chapters[0].id);
+              if (!target) return;
+              const savedChapterId = lastChapterByBook?.[target.id];
+              const resumeChapter =
+                (savedChapterId && target.chapters.find((c) => c.id === savedChapterId)) ||
+                target.chapters[0];
+              if (resumeChapter) {
+                onSelectChapter(target.id, resumeChapter.id);
               }
             }}
             className="flex-1 min-w-0 h-8 px-2.5 rounded-xl bg-[#F4F6FA] dark:bg-slate-800 border border-transparent hover:border-slate-200 dark:hover:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500 truncate"
