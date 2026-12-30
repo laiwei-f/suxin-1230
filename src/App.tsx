@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AiConfigModal } from './components/AiConfigModal';
 import { AssistantPanel } from './components/AssistantPanel';
 import { BookshelfView } from './components/BookshelfView';
+import { ChapterMarkerModal } from './components/ChapterMarkerModal';
 import { EntitiesHubView } from './components/EntitiesHubView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MindMapBoard } from './components/MindMapBoard';
@@ -25,7 +26,18 @@ import {
   readLocalReadingState,
   updateSavedReadingPosition,
 } from './lib/readingProgress';
-import { ActiveTab, AiMode, EntityCategory } from './types/reader';
+import {
+  ActiveTab,
+  AiMode,
+  CHAPTER_BOOKMARK_PARA_ID,
+  CHAPTER_TAG_INTERESTED,
+  CHAPTER_TAG_KEY_PLOT,
+  ChapterData,
+  ChapterMarker,
+  EntityCategory,
+  isChapterMarkerActive,
+  parseChapterMarker,
+} from './types/reader';
 
 function ReaderWorkspace() {
   const store = useReaderStore();
@@ -61,6 +73,10 @@ function ReaderWorkspace() {
   const [scholarsModalOpen, setScholarsModalOpen] = useState(false);
   const [entitiesModalOpen, setEntitiesModalOpen] = useState(false);
   const [aiConfigOpen, setAiConfigOpen] = useState(false);
+  const [editingChapterMarker, setEditingChapterMarker] = useState<{
+    bookId: string;
+    chapter: ChapterData;
+  } | null>(null);
   const [desktopAiConfigured, setDesktopAiConfigured] = useState(false);
   const inDesktop = isTauriRuntime();
 
@@ -179,6 +195,20 @@ function ReaderWorkspace() {
     }
     return counts;
   }, [currentBook, store.annotations]);
+
+  const chapterMarkers = useMemo(() => {
+    const markers: Record<string, ChapterMarker> = {};
+    if (!currentBook) return markers;
+    for (const bm of store.bookmarks) {
+      if (bm.bookId !== currentBook.id) continue;
+      if (bm.paragraphId !== CHAPTER_BOOKMARK_PARA_ID) continue;
+      const parsed = parseChapterMarker(bm);
+      if (isChapterMarkerActive(parsed)) {
+        markers[bm.chapterId] = parsed;
+      }
+    }
+    return markers;
+  }, [currentBook, store.bookmarks]);
 
   const totalEntityCount = useMemo(() => {
     const builtIn = store.allBooks.reduce(
@@ -554,6 +584,26 @@ function ReaderWorkspace() {
     [store]
   );
 
+  const handleSaveChapterMarker = useCallback(
+    (bookId: string, chapterId: string, marker: ChapterMarker) => {
+      const tags: string[] = [];
+      if (marker.keyPlot) tags.push(CHAPTER_TAG_KEY_PLOT);
+      if (marker.interested) tags.push(CHAPTER_TAG_INTERESTED);
+      const summary = marker.summary.trim().slice(0, 1000);
+      const isActive = marker.keyPlot || marker.interested || Boolean(summary);
+      store.upsertBookmark(bookId, chapterId, CHAPTER_BOOKMARK_PARA_ID, () => ({
+        isStarred: isActive,
+        customTags: tags,
+        summary,
+      }));
+    },
+    [store]
+  );
+
+  const handleEditChapterMarker = useCallback((bookId: string, chapter: ChapterData) => {
+    setEditingChapterMarker({ bookId, chapter });
+  }, []);
+
   const handleAddCustomTag = useCallback(
     (bookId: string, chapterId: string, paragraphId: string, tag: string) => {
       store.upsertBookmark(bookId, chapterId, paragraphId, (prev) => {
@@ -628,6 +678,8 @@ function ReaderWorkspace() {
                 onSelectChapter={handleSelectChapter}
                 onOpenBookshelf={() => setActiveTab('bookshelf')}
                 annotationCountsByChapter={annotationCountsByChapter}
+                chapterMarkers={chapterMarkers}
+                onEditChapterMarker={handleEditChapterMarker}
                 revealToken={tocRevealToken}
               />
             </div>
@@ -667,6 +719,8 @@ function ReaderWorkspace() {
             focusedAnnotationId={focusedAnnotationId}
             focusedEntityTarget={focusedEntityTarget}
             onClearFocusedEntity={() => setFocusedEntityTarget(null)}
+            chapterMarker={chapterMarkers[currentChapter.id]}
+            onEditChapterMarker={() => handleEditChapterMarker(currentBook.id, currentChapter)}
           />
 
           {assistantOpen && (
@@ -797,6 +851,32 @@ function ReaderWorkspace() {
             setDesktopAiConfigured(configured);
             if (configured) setAiError(null);
           }}
+        />
+      )}
+
+      {editingChapterMarker && (
+        <ChapterMarkerModal
+          open
+          chapterTitle={editingChapterMarker.chapter.chapterTitle}
+          volumeLabel={[
+            editingChapterMarker.chapter.volumeTitle,
+            editingChapterMarker.chapter.sectionTitle,
+          ]
+            .filter((s) => s && s !== '正文卷' && s !== editingChapterMarker.chapter.chapterTitle)
+            .join(' · ')}
+          initialMarker={
+            editingChapterMarker.bookId === currentBook?.id
+              ? chapterMarkers[editingChapterMarker.chapter.id]
+              : undefined
+          }
+          onClose={() => setEditingChapterMarker(null)}
+          onSave={(marker) =>
+            handleSaveChapterMarker(
+              editingChapterMarker.bookId,
+              editingChapterMarker.chapter.id,
+              marker
+            )
+          }
         />
       )}
     </div>

@@ -156,7 +156,7 @@ export function buildRecordCountsByBookId(data: {
     c.total++;
   }
   for (const b of data.bookmarks) {
-    if (!b.isStarred && b.customTags.length === 0) continue;
+    if (!b.isStarred && b.customTags.length === 0 && !(b.summary && b.summary.trim())) continue;
     const c = ensure(b.bookId);
     c.bookmarks++;
     c.total++;

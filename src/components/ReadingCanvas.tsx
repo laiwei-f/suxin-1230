@@ -9,7 +9,10 @@ import {
   Copy,
   Download,
   Edit3,
+  FileText,
+  Flag,
   GitFork,
+  Heart,
   Languages,
   MapPin,
   Maximize2,
@@ -44,6 +47,7 @@ import {
   BookData,
   BookmarkItem,
   ChapterData,
+  ChapterMarker,
   EntityCalendar,
   EntityCategory,
   EntityDomainMode,
@@ -53,6 +57,7 @@ import {
   EntityPlaceChangeItem,
   EntityRelationItem,
   HighlightColor,
+  isChapterMarkerActive,
   ParagraphData,
   ReaderPreferences,
   ScholarNote,
@@ -185,6 +190,8 @@ interface ReadingCanvasProps {
   focusedAnnotationId?: string | null;
   focusedEntityTarget?: { id: string; name: string; category: EntityCategory } | null;
   onClearFocusedEntity?: () => void;
+  chapterMarker?: ChapterMarker;
+  onEditChapterMarker?: () => void;
 }
 
 const COLOR_STYLES: Record<
@@ -1027,6 +1034,8 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
   focusedAnnotationId,
   focusedEntityTarget,
   onClearFocusedEntity,
+  chapterMarker,
+  onEditChapterMarker,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const contentWrapperRef = useRef<HTMLDivElement>(null);
@@ -2435,9 +2444,62 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
 
         {/* Chapter Header */}
         <div className="mb-6 pb-5 border-b border-slate-100 dark:border-slate-800/70">
-          <h1 className="text-2xl lg:text-[28px] font-bold font-classical text-slate-900 dark:text-slate-100 tracking-tight">
-            {chapter.chapterTitle}
-          </h1>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <h1 className="text-2xl lg:text-[28px] font-bold font-classical text-slate-900 dark:text-slate-100 tracking-tight">
+              {chapter.chapterTitle}
+            </h1>
+            {onEditChapterMarker && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 shrink-0">
+                {isChapterMarkerActive(chapterMarker) ? (
+                  <>
+                    {chapterMarker?.keyPlot && (
+                      <button
+                        type="button"
+                        onClick={onEditChapterMarker}
+                        title="编辑章节标记与简介"
+                        className="h-7 px-2.5 rounded-xl border border-amber-300/90 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/45 text-amber-600 dark:text-amber-400 text-xs font-semibold inline-flex items-center gap-1 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 transition-colors"
+                      >
+                        <Flag className="w-3 h-3 fill-current" />
+                        <span>关键剧情</span>
+                      </button>
+                    )}
+                    {chapterMarker?.interested && (
+                      <button
+                        type="button"
+                        onClick={onEditChapterMarker}
+                        title="编辑章节标记与简介"
+                        className="h-7 px-2.5 rounded-xl border border-rose-300/90 dark:border-rose-700/80 bg-rose-50 dark:bg-rose-950/45 text-rose-600 dark:text-rose-400 text-xs font-semibold inline-flex items-center gap-1 hover:bg-rose-100/80 dark:hover:bg-rose-900/50 transition-colors"
+                      >
+                        <Heart className="w-3 h-3 fill-current" />
+                        <span>感兴趣</span>
+                      </button>
+                    )}
+                    {!chapterMarker?.keyPlot && !chapterMarker?.interested && (
+                      <button
+                        type="button"
+                        onClick={onEditChapterMarker}
+                        title="编辑章节标记与简介"
+                        className="h-7 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-xs font-medium inline-flex items-center gap-1 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                      >
+                        <FileText className="w-3 h-3" />
+                        <span>已添简介</span>
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onEditChapterMarker}
+                    title="添加关键剧情、感兴趣标记或章节简介"
+                    className="h-8 px-2.5 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-transparent text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:border-amber-200 dark:hover:border-amber-800/70 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    <span>标记剧情</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-400 dark:text-slate-500">
             <span>〔{chapter.eraLabel}〕</span>
             <span aria-hidden="true">·</span>
@@ -2451,6 +2513,25 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               </>
             )}
           </div>
+          {chapterMarker?.summary?.trim() && (
+            <button
+              type="button"
+              onClick={onEditChapterMarker}
+              title="点击编辑章节标记与简介"
+              className={`mt-3.5 w-full text-left px-3.5 py-2.5 rounded-xl border border-l-[3px] text-xs leading-relaxed transition-colors ${
+                chapterMarker.keyPlot
+                  ? 'bg-amber-50/55 dark:bg-amber-950/25 border-amber-200/70 dark:border-amber-900/50 border-l-amber-400 hover:bg-amber-50/90 dark:hover:bg-amber-950/40'
+                  : chapterMarker.interested
+                    ? 'bg-rose-50/55 dark:bg-rose-950/25 border-rose-200/70 dark:border-rose-900/50 border-l-rose-400 hover:bg-rose-50/90 dark:hover:bg-rose-950/40'
+                    : 'bg-slate-50/80 dark:bg-slate-800/45 border-slate-200/70 dark:border-slate-700/60 border-l-slate-300 dark:border-l-slate-600 hover:bg-slate-100/70 dark:hover:bg-slate-800/75'
+              }`}
+            >
+              <span className="font-semibold text-slate-600 dark:text-slate-300 mr-1.5">简介：</span>
+              <span className="text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                {chapterMarker.summary.trim()}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Standard EPUB-style In-Book CONTENTS Page */}

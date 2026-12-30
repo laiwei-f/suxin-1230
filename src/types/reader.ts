@@ -173,8 +173,37 @@ export interface BookmarkItem {
   paragraphId: string;
   isStarred: boolean;
   customTags: string[];
+  summary?: string;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export const CHAPTER_BOOKMARK_PARA_ID = '__chapter__';
+export const CHAPTER_TAG_KEY_PLOT = '关键剧情';
+export const CHAPTER_TAG_INTERESTED = '感兴趣';
+
+export interface ChapterMarker {
+  keyPlot: boolean;
+  interested: boolean;
+  summary: string;
+}
+
+export function isChapterMarkerActive(marker?: ChapterMarker | null): boolean {
+  if (!marker) return false;
+  return Boolean(marker.keyPlot || marker.interested || marker.summary.trim());
+}
+
+export function parseChapterMarker(bm: BookmarkItem): ChapterMarker {
+  const summary = (bm.summary || '').trim();
+  const hasKeyPlotTag = bm.customTags.includes(CHAPTER_TAG_KEY_PLOT);
+  const hasInterestedTag = bm.customTags.includes(CHAPTER_TAG_INTERESTED);
+  // Preserve legacy chapter stars created before plot tags existed
+  const isLegacyStar = bm.isStarred && !hasKeyPlotTag && !hasInterestedTag && !summary;
+  return {
+    keyPlot: hasKeyPlotTag || isLegacyStar,
+    interested: hasInterestedTag,
+    summary,
+  };
 }
 
 export interface UserParagraphTranslation {

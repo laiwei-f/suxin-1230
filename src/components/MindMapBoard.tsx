@@ -27,6 +27,7 @@ import {
   AnnotationItem,
   BookData,
   BookmarkItem,
+  CHAPTER_BOOKMARK_PARA_ID,
   HighlightColor,
 } from '../types/reader';
 
@@ -365,6 +366,7 @@ export const MindMapBoard: React.FC<MindMapBoardProps> = ({
     }
     for (const bm of bookmarks) {
       if (!allowedIds.has(bm.bookId) || !bm.isStarred) continue;
+      if (bm.paragraphId === CHAPTER_BOOKMARK_PARA_ID) continue;
       total++;
       const unique = new Set((bm.customTags || []).map((t) => t.trim()).filter(Boolean));
       unique.forEach((tag) => counts.set(tag, (counts.get(tag) || 0) + 1));

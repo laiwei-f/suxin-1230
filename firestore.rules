@@ -79,7 +79,7 @@ service cloud.firestore {
 
     function isValidBookmark(data) {
       return data.keys().hasAll(['ownerId', 'bookId', 'chapterId', 'paragraphId', 'isStarred', 'customTags', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'bookId', 'chapterId', 'paragraphId', 'isStarred', 'customTags', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'bookId', 'chapterId', 'paragraphId', 'isStarred', 'customTags', 'summary', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidSlug(data.bookId)
@@ -87,6 +87,7 @@ service cloud.firestore {
         && isValidSlug(data.paragraphId)
         && data.isStarred is bool
         && isValidTagList(data.customTags)
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 1000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -234,7 +235,7 @@ service cloud.firestore {
         && incoming().paragraphId == existing().paragraphId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['isStarred', 'customTags', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isStarred', 'customTags', 'summary', 'updatedAt']);
       allow delete: if isVerified() && isValidId(bookmarkId) && isOwner(existing().ownerId);
     }
 

@@ -115,6 +115,11 @@
           "type": "array",
           "description": "Bounded list of custom tags (max 8)."
         },
+        "summary": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional brief plot summary for chapter-level markers."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

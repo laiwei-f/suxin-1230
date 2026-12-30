@@ -552,6 +552,7 @@ export function useReaderStore() {
             paragraphId: String(data.paragraphId || ''),
             isStarred: Boolean(data.isStarred),
             customTags: Array.isArray(data.customTags) ? data.customTags.map(String) : [],
+            summary: typeof data.summary === 'string' ? data.summary : undefined,
             createdAtMs: tsToMs(data.createdAt),
             updatedAtMs: tsToMs(data.updatedAt),
           };
@@ -967,7 +968,11 @@ export function useReaderStore() {
       bookId: string,
       chapterId: string,
       paragraphId: string,
-      updater: (existing?: BookmarkItem) => { isStarred: boolean; customTags: string[] }
+      updater: (existing?: BookmarkItem) => {
+        isStarred: boolean;
+        customTags: string[];
+        summary?: string;
+      }
     ) => {
       const sBook = sanitizeSlug(bookId);
       const sChap = sanitizeSlug(chapterId);
@@ -980,6 +985,10 @@ export function useReaderStore() {
         .map((t) => t.trim().slice(0, 40))
         .filter(Boolean)
         .slice(0, 8);
+      const cleanSummary =
+        nextValues.summary !== undefined
+          ? nextValues.summary.trim().slice(0, 1000)
+          : existing?.summary?.trim().slice(0, 1000);
 
       const docId = existing?.id || buildCompositeDocId(sBook, sChap, sPara);
 
@@ -987,7 +996,7 @@ export function useReaderStore() {
         const now = Date.now();
         setBookmarks((prev) => {
           const rest = prev.filter((b) => b.id !== docId);
-          if (!nextValues.isStarred && cleanTags.length === 0) return rest;
+          if (!nextValues.isStarred && cleanTags.length === 0 && !cleanSummary) return rest;
           return [
             {
               id: docId,
@@ -997,6 +1006,7 @@ export function useReaderStore() {
               paragraphId: sPara,
               isStarred: nextValues.isStarred,
               customTags: cleanTags,
+              ...(cleanSummary !== undefined ? { summary: cleanSummary } : {}),
               createdAtMs: existing?.createdAtMs || now,
               updatedAtMs: now,
             },
@@ -1012,6 +1022,7 @@ export function useReaderStore() {
           await updateDoc(doc(db, 'bookmarks', docId), {
             isStarred: nextValues.isStarred,
             customTags: cleanTags,
+            ...(cleanSummary !== undefined ? { summary: cleanSummary } : {}),
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -1022,6 +1033,7 @@ export function useReaderStore() {
             paragraphId: sPara,
             isStarred: nextValues.isStarred,
             customTags: cleanTags,
+            ...(cleanSummary ? { summary: cleanSummary } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
