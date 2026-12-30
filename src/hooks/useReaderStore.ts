@@ -213,7 +213,7 @@ export function useReaderStore() {
           mindMapBookId: res.state.mindMapBookId,
         });
       }
-      if (res.scrollUpdated || res.positionUpdated) {
+      if (res.scrollUpdated || res.positionUpdated || res.chapterMapUpdated) {
         setReadingHydrationVersion((v) => v + 1);
       }
     });

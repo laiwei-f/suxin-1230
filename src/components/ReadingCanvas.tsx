@@ -1034,6 +1034,9 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
   const scrollCaptureTimerRef = useRef<number | null>(null);
   const cancelRestoreRef = useRef<(() => void) | null>(null);
   const userScrolledKeyRef = useRef<string | null>(null);
+  const lastLiveScrollRef = useRef<{ key: string; anchor: ScrollAnchor } | null>(null);
+  const prevScrollKeyRef = useRef<string | null>(null);
+  const prevHydrationVersionRef = useRef<number>(scrollHydrationVersion);
   const scrollKey = `${book.id}::${chapter.id}`;
   const activeScrollKeyRef = useRef(scrollKey);
   activeScrollKeyRef.current = scrollKey;
@@ -1165,6 +1168,15 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
   const [leaderLine, setLeaderLine] = useState<LeaderLineCoords | null>(null);
 
   useEffect(() => {
+    setExpandedComments({});
+    setExpandedScholarNotes({});
+    setShowBuiltinTrByPara({});
+    setAddingTagParaId(null);
+    setNewTagInput('');
+    setComposer(null);
+  }, [book.id, chapter.id]);
+
+  useEffect(() => {
     setSelectionPopover(null);
     setViewedEntity(null);
     setViewedAnnotation(null);
@@ -1174,7 +1186,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
     setFocusedAnnId(focusedAnnotationId || null);
     setFocusedScholarId(null);
     if (!focusedAnnotationId) setLeaderLine(null);
-  }, [chapter.id, focusedAnnotationId]);
+  }, [book.id, chapter.id, focusedAnnotationId]);
 
   useEffect(() => {
     if (!viewedAnnotation && !viewedScholarNote) return;
@@ -1194,13 +1206,20 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
     const wrapper = contentWrapperRef.current;
     if (!el) return;
 
+    const isSameKeyHydrationBump =
+      prevScrollKeyRef.current === scrollKey &&
+      prevHydrationVersionRef.current !== scrollHydrationVersion;
+    prevScrollKeyRef.current = scrollKey;
+    prevHydrationVersionRef.current = scrollHydrationVersion;
+
     if (hasExplicitJumpTarget) {
       isRestoringScrollRef.current = false;
       return;
     }
 
-    // Never overwrite a chapter the user has already scrolled during this session when disk state finishes hydrating
-    if (scrollHydrationVersion > 0 && hasSessionTouchedScroll(scrollKey)) {
+    // Only skip overwriting when mid-session disk hydration arrives on a chapter the user has already scrolled.
+    // Remounting after switching tabs or changing chapters must always restore the saved anchor.
+    if (isSameKeyHydrationBump && hasSessionTouchedScroll(scrollKey)) {
       return;
     }
 
@@ -1263,7 +1282,9 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
     };
   }, [scrollKey, hasExplicitJumpTarget, scrollHydrationVersion]);
 
-  // Capture & flush the live scroll anchor cleanly on chapter switch or unmount
+  // Capture & flush the live scroll anchor cleanly on chapter switch or unmount.
+  // Uses the anchor cached during onScroll so React 19 ref clearing (unmount) and
+  // DOM mutation before cleanup (chapter switch) never drop the user's latest position.
   useEffect(() => {
     const key = scrollKey;
     return () => {
@@ -1271,8 +1292,11 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
         window.clearTimeout(scrollCaptureTimerRef.current);
         scrollCaptureTimerRef.current = null;
       }
-      if (
+      if (lastLiveScrollRef.current && lastLiveScrollRef.current.key === key) {
+        setSavedScrollAnchor(key, lastLiveScrollRef.current.anchor);
+      } else if (
         containerRef.current &&
+        containerRef.current.isConnected &&
         containerRef.current.dataset.scrollKey === key &&
         !isRestoringScrollRef.current &&
         userScrolledKeyRef.current === key
@@ -1294,11 +1318,16 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
       const key = activeScrollKeyRef.current;
       if (
         el &&
+        el.isConnected &&
         el.dataset.scrollKey === key &&
         !isRestoringScrollRef.current &&
         (userScrolledKeyRef.current === key || el.scrollTop > 2)
       ) {
-        setSavedScrollAnchor(key, captureScrollAnchor(el));
+        const anchor = captureScrollAnchor(el);
+        lastLiveScrollRef.current = { key, anchor };
+        setSavedScrollAnchor(key, anchor);
+      } else if (lastLiveScrollRef.current && lastLiveScrollRef.current.key === key) {
+        setSavedScrollAnchor(key, lastLiveScrollRef.current.anchor);
       }
       flushReadingProgressNow();
     };
@@ -1348,7 +1377,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
-  }, [focusedAnnotationId, focusedEntityTarget, focusedParagraphId, chapter.id]);
+  }, [focusedAnnotationId, focusedEntityTarget, focusedParagraphId, book.id, chapter.id]);
 
   const chapterIndex = book.chapters.findIndex((c) => c.id === chapter.id);
   const prevChapter = chapterIndex > 0 ? book.chapters[chapterIndex - 1] : null;
@@ -1808,6 +1837,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
   }, [
     focusedAnnId,
     resolvedChapterAnnotations,
+    book.id,
     chapter.id,
     prefs.fontSize,
     prefs.showTranslation,
@@ -2183,7 +2213,10 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
           if (isRestoringScrollRef.current) return;
           const target = e.currentTarget;
           const capturedKey = scrollKey;
+          if (!target.isConnected || target.dataset.scrollKey !== capturedKey) return;
           userScrolledKeyRef.current = capturedKey;
+          const liveAnchor = captureScrollAnchor(target);
+          lastLiveScrollRef.current = { key: capturedKey, anchor: liveAnchor };
           if (scrollCaptureTimerRef.current !== null) {
             window.clearTimeout(scrollCaptureTimerRef.current);
           }
@@ -2192,9 +2225,9 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
             if (
               !isRestoringScrollRef.current &&
               activeScrollKeyRef.current === capturedKey &&
-              target.dataset.scrollKey === capturedKey
+              lastLiveScrollRef.current?.key === capturedKey
             ) {
-              setSavedScrollAnchor(capturedKey, captureScrollAnchor(target));
+              setSavedScrollAnchor(capturedKey, lastLiveScrollRef.current.anchor);
             }
           }, 140);
         }}

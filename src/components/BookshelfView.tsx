@@ -36,6 +36,7 @@ interface BookshelfViewProps {
   annotations: AnnotationItem[];
   bookmarks: BookmarkItem[];
   currentBookId: string;
+  lastChapterByBook?: Record<string, string>;
   onSelectChapter: (bookId: string, chapterId: string) => void;
   onOpenMindMapForBook: (bookId: string) => void;
   onAddCustomBook: (input: {
@@ -107,6 +108,7 @@ export const BookshelfView: React.FC<BookshelfViewProps> = ({
   annotations,
   bookmarks,
   currentBookId,
+  lastChapterByBook,
   onSelectChapter,
   onOpenMindMapForBook,
   onAddCustomBook,
@@ -465,6 +467,12 @@ export const BookshelfView: React.FC<BookshelfViewProps> = ({
           const tone = COVER_PALETTES[book.coverTone || (book.isCustom ? 'teal' : 'cobalt')];
           const stat = statsByBook[book.id] || { annotations: 0, stars: 0 };
           const isCurrent = book.id === currentBookId;
+          const savedChapterId = lastChapterByBook?.[book.id];
+          const savedChapter = savedChapterId
+            ? book.chapters.find((c) => c.id === savedChapterId)
+            : undefined;
+          const resumeChapter = savedChapter || book.chapters[0];
+          const hasResumeProgress = Boolean(savedChapter || isCurrent);
           const formatLabel =
             book.format === 'epub'
               ? 'EPUB'
@@ -488,8 +496,7 @@ export const BookshelfView: React.FC<BookshelfViewProps> = ({
               {/* Stylized Book Cover Top */}
               <div
                 onClick={() => {
-                  const firstCh = book.chapters[0];
-                  if (firstCh) onSelectChapter(book.id, firstCh.id);
+                  if (resumeChapter) onSelectChapter(book.id, resumeChapter.id);
                 }}
                 className={`relative h-44 p-5 cursor-pointer bg-gradient-to-br ${tone.bg} flex flex-col justify-between overflow-hidden`}
               >
@@ -574,13 +581,12 @@ export const BookshelfView: React.FC<BookshelfViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const firstCh = book.chapters[0];
-                      if (firstCh) onSelectChapter(book.id, firstCh.id);
+                      if (resumeChapter) onSelectChapter(book.id, resumeChapter.id);
                     }}
                     className="flex-1 h-8 rounded-xl bg-[#EEF4FF] dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-[#1D4ED8] dark:text-blue-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
                   >
                     <BookOpen className="w-3.5 h-3.5" />
-                    <span>开始精读</span>
+                    <span>{hasResumeProgress ? '继续精读' : '开始精读'}</span>
                   </button>
 
                   <button

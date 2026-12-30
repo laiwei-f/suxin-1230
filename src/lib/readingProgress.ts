@@ -294,6 +294,7 @@ export function hasSessionTouchedScroll(key: string): boolean {
 export async function hydrateReadingProgressFromDesktop(): Promise<{
   positionUpdated: boolean;
   scrollUpdated: boolean;
+  chapterMapUpdated: boolean;
   state: ReturnType<typeof readLocalReadingState>;
 }> {
   hydrateScrollMemory();
@@ -303,6 +304,7 @@ export async function hydrateReadingProgressFromDesktop(): Promise<{
     return {
       positionUpdated: false,
       scrollUpdated: false,
+      chapterMapUpdated: false,
       state: readLocalReadingState(),
     };
   }
@@ -314,6 +316,7 @@ export async function hydrateReadingProgressFromDesktop(): Promise<{
     );
     let positionUpdated = false;
     let scrollUpdated = false;
+    let chapterMapUpdated = false;
 
     if (disk && typeof disk === 'object') {
       const diskAnchors = sanitizeScrollAnchors(disk.scrollAnchors);
@@ -357,6 +360,12 @@ export async function hydrateReadingProgressFromDesktop(): Promise<{
       const diskChapterMap = sanitizeChapterMap(disk.lastChapterByBook);
 
       const mergedChapterMap = { ...diskChapterMap, ...localState.lastChapterByBook };
+      for (const [bookId, chapterId] of Object.entries(mergedChapterMap)) {
+        if (localState.lastChapterByBook[bookId] !== chapterId) {
+          chapterMapUpdated = true;
+          break;
+        }
+      }
       localState.lastChapterByBook = mergedChapterMap;
 
       if (
@@ -396,6 +405,7 @@ export async function hydrateReadingProgressFromDesktop(): Promise<{
     return {
       positionUpdated,
       scrollUpdated,
+      chapterMapUpdated,
       state: readLocalReadingState(),
     };
   } finally {

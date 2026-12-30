@@ -49,6 +49,9 @@ function ReaderWorkspace() {
   const [mindMapBookId, setMindMapBookId] = useState<string>(
     initialReadingStateRef.current.mindMapBookId
   );
+  const [lastChapterByBook, setLastChapterByBook] = useState<Record<string, string>>(
+    initialReadingStateRef.current.lastChapterByBook
+  );
 
   const [tocOpen, setTocOpen] = useState(true);
   const [tocRevealToken, setTocRevealToken] = useState(0);
@@ -106,6 +109,13 @@ function ReaderWorkspace() {
     setMindMapBookId(pos.mindMapBookId);
   }, [store.hydratedReadingPosition]);
 
+  // Keep per-book resume map synced after desktop state hydration finishes
+  useEffect(() => {
+    if (store.readingHydrationVersion === 0 && !store.hydratedReadingPosition) return;
+    const latest = readLocalReadingState().lastChapterByBook;
+    setLastChapterByBook((prev) => ({ ...latest, ...prev }));
+  }, [store.hydratedReadingPosition, store.readingHydrationVersion]);
+
   const savedBookPresent = useMemo(
     () => store.allBooks.some((b) => b.id === currentBookId),
     [store.allBooks, currentBookId]
@@ -123,6 +133,36 @@ function ReaderWorkspace() {
       currentBook?.chapters[0],
     [currentBook, currentChapterId]
   );
+
+  // Repair stale book/chapter IDs (e.g., after deleting a custom book) once the full library is loaded
+  useEffect(() => {
+    if (!store.booksLoaded || !currentBook || !currentChapter) return;
+    const patch: { bookId?: string; chapterId?: string; mindMapBookId?: string } = {};
+    if (currentBook.id !== currentBookId) {
+      setCurrentBookId(currentBook.id);
+      patch.bookId = currentBook.id;
+    }
+    if (currentChapter.id !== currentChapterId) {
+      setCurrentChapterId(currentChapter.id);
+      patch.chapterId = currentChapter.id;
+    }
+    if (!store.allBooks.some((b) => b.id === mindMapBookId)) {
+      setMindMapBookId(currentBook.id);
+      patch.mindMapBookId = currentBook.id;
+    }
+    if (Object.keys(patch).length > 0) {
+      updateSavedReadingPosition({
+        bookId: patch.bookId ?? currentBook.id,
+        chapterId: patch.chapterId ?? currentChapter.id,
+        mindMapBookId: patch.mindMapBookId,
+      });
+      setLastChapterByBook((prev) =>
+        prev[currentBook.id] === currentChapter.id
+          ? prev
+          : { ...prev, [currentBook.id]: currentChapter.id }
+      );
+    }
+  }, [store.booksLoaded, store.allBooks, currentBook, currentChapter, currentBookId, currentChapterId, mindMapBookId]);
 
   const annotationCountsByChapter = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -147,6 +187,7 @@ function ReaderWorkspace() {
     setCurrentBookId(bookId);
     setCurrentChapterId(chapterId);
     setMindMapBookId(bookId);
+    setLastChapterByBook((prev) => ({ ...prev, [bookId]: chapterId }));
     updateSavedReadingPosition({ bookId, chapterId, mindMapBookId: bookId });
     setFocusedParagraphId(null);
     setFocusedAnnotationId(null);
@@ -168,6 +209,7 @@ function ReaderWorkspace() {
       setCurrentBookId(bookId);
       setCurrentChapterId(chapterId);
       setMindMapBookId(bookId);
+      setLastChapterByBook((prev) => ({ ...prev, [bookId]: chapterId }));
       updateSavedReadingPosition({ bookId, chapterId, mindMapBookId: bookId });
       setFocusedParagraphId(paragraphId);
       setFocusedAnnotationId(annotationId || null);
@@ -641,7 +683,8 @@ function ReaderWorkspace() {
               books={store.allBooks}
               annotations={store.annotations}
               bookmarks={store.bookmarks}
-              currentBookId={currentBookId}
+              currentBookId={currentBook?.id || currentBookId}
+              lastChapterByBook={lastChapterByBook}
               onSelectChapter={handleSelectChapter}
               onOpenMindMapForBook={handleOpenMindMapForBook}
               onAddCustomBook={store.addCustomBook}

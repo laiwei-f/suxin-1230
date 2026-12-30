@@ -67,6 +67,16 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   } | null>(null);
 
   const lastFetchedKeyRef = useRef('');
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const runFetchModels = useCallback(
     async (targetDraft: DesktopAiConfig, silent = false) => {
@@ -160,6 +170,10 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
       });
     return () => {
       active = false;
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
     };
   }, [open, runFetchModels]);
 
@@ -235,7 +249,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
           (saved.provider === 'proxy' && Boolean(saved.proxyUrl)));
       onSaved?.(configured);
       setStatusMsg({ type: 'ok', text: '已保存至本地 data/ai_config.json' });
-      window.setTimeout(() => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
         onClose();
       }, 450);
     } catch (err) {
