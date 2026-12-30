@@ -2843,7 +2843,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               <article
                 key={p.id}
                 id={`para-${p.id}`}
-                className={`group relative ${rowGapClass} ${
+                className={`relative ${rowGapClass} ${
                   isSubHeadingPara
                     ? `mt-0 pt-0 ${hasSideNotes ? 'pb-3' : 'pb-1.5'}`
                     : hasAttachedSubHeading
@@ -2853,155 +2853,155 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                         : 'py-1.5'
                 } transition-colors`}
               >
-                {/* Floating Hover Micro-Toolbar (zero vertical layout space, keeps all paragraphs uniform) */}
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  className={`${
-                    addingTagParaId === p.id
-                      ? 'flex'
-                      : 'hidden group-hover:flex group-focus-within:flex'
-                  } items-center gap-1 absolute -top-3.5 lg:right-[42%] right-0 z-20 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-sm px-2 py-0.5 backdrop-blur-xs text-[11px]`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onToggleBookmarkStar(book.id, chapter.id, p.id)}
-                    title={isStarred ? '取消星标' : '星标收藏'}
-                    className={`h-6 px-1.5 rounded-lg flex items-center gap-1 transition-colors ${
-                      isStarred
-                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 font-medium'
-                        : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100/80 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Star className={`w-3 h-3 ${isStarred ? 'fill-current' : ''}`} />
-                    <span>{isStarred ? '已收藏' : '收藏'}</span>
-                  </button>
-
-                  {addingTagParaId === p.id ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (newTagInput.trim()) {
-                          onAddCustomTag(book.id, chapter.id, p.id, newTagInput.trim());
-                        }
-                        setNewTagInput('');
-                        setAddingTagParaId(null);
-                      }}
-                      className="inline-flex items-center"
-                    >
-                      <input
-                        autoFocus
-                        type="text"
-                        value={newTagInput}
-                        onChange={(e) => setNewTagInput(e.target.value)}
-                        onBlur={() => setAddingTagParaId(null)}
-                        placeholder="输入标签…"
-                        className="w-20 h-6 px-2 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] focus:outline-none"
-                      />
-                    </form>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setAddingTagParaId(p.id)}
-                      title="添加标签"
-                      className="h-6 px-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-0.5 transition-colors"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>标签</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setComposer({
-                        mode: 'create',
-                        paragraphId: p.id,
-                        quote: (p.originalText || '').slice(0, 60),
-                        note: '',
-                        color: 'blue',
-                        tagsInput: p.topicTags[0] || '',
-                      })
-                    }
-                    className="h-6 px-2 rounded-lg text-slate-500 hover:text-[#1D4ED8] hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
-                  >
-                    <MessageSquarePlus className="w-3 h-3" />
-                    <span>批注</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => openTranslationEditor(p)}
-                    title={userTranslation ? '编辑本段自译文' : '在右侧为本段添加白话译文'}
-                    className={`h-6 px-2 rounded-lg flex items-center gap-1 transition-colors ${
-                      userTranslation
-                        ? 'text-teal-700 dark:text-teal-300 bg-teal-50/80 dark:bg-teal-950/40 font-medium'
-                        : 'text-slate-500 hover:text-teal-700 dark:hover:text-teal-300 hover:bg-slate-100/80 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Languages className="w-3 h-3" />
-                    <span>{userTranslation ? '改译文' : '译文'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEntityComposer(
-                        createEmptyEntityDraft({
-                          paragraphId: p.id,
-                          category: 'person',
-                          domainMode: guessBookDomainMode(book),
-                        })
-                      )
-                    }
-                    title="为本段人物或地点添加释义卡片"
-                    className="h-6 px-2 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
-                  >
-                    <User className="w-3 h-3 text-indigo-500" />
-                    <span>标词条</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onAskAiForPassage(p.originalText || chapter.chapterTitle, 'deep', undefined, {
-                        paragraphId: p.id,
-                        quote: (p.originalText || chapter.chapterTitle).slice(0, 120),
-                      })
-                    }
-                    className="h-6 px-2 rounded-lg text-slate-500 hover:text-[#1D4ED8] hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
-                  >
-                    <Sparkles className="w-3 h-3 text-[#2563EB]" />
-                    <span>AI 精读</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(
-                        `${p.originalText}\n——${book.title}·${chapter.chapterTitle}`
-                      );
-                      setCopiedParaId(p.id);
-                      setTimeout(() => setCopiedParaId(null), 1500);
-                    }}
-                    title="复制本段"
-                    className="h-6 w-6 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center justify-center transition-colors"
-                  >
-                    {copiedParaId === p.id ? (
-                      <Check className="w-3 h-3 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                  </button>
-                </div>
-
                 {/* Uniform Grid Across Entire Chapter — always reserve side column so prose width never shifts */}
                 <div className="grid items-stretch grid-cols-1 lg:grid-cols-12">
                   {/* LEFT ZONE: Classical Literary Serif Prose + EPUB Illustrations */}
                   <div
                     data-para-source={p.id}
                     onMouseUp={() => handleMouseUp(p.id)}
-                    className={`font-classical text-slate-900 dark:text-slate-100 select-text ${fontSizeClass} lg:col-span-7 lg:pr-7`}
+                    className={`relative group/prose font-classical text-slate-900 dark:text-slate-100 select-text ${fontSizeClass} lg:col-span-7 lg:pr-7`}
                   >
+                    {/* Floating Hover Micro-Toolbar (scoped to left prose zone so hovering right annotation column never shows it) */}
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseUp={(e) => e.stopPropagation()}
+                      className={`${
+                        addingTagParaId === p.id
+                          ? 'flex'
+                          : 'hidden group-hover/prose:flex group-focus-within/prose:flex'
+                      } items-center gap-1 absolute -top-5 lg:right-7 right-0 z-20 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-sm px-2 py-0.5 backdrop-blur-xs font-sans select-none whitespace-nowrap text-[11px]`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onToggleBookmarkStar(book.id, chapter.id, p.id)}
+                        title={isStarred ? '取消星标' : '星标收藏'}
+                        className={`h-6 px-1.5 rounded-lg flex items-center gap-1 transition-colors ${
+                          isStarred
+                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 font-medium'
+                            : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100/80 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Star className={`w-3 h-3 ${isStarred ? 'fill-current' : ''}`} />
+                        <span>{isStarred ? '已收藏' : '收藏'}</span>
+                      </button>
+
+                      {addingTagParaId === p.id ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (newTagInput.trim()) {
+                              onAddCustomTag(book.id, chapter.id, p.id, newTagInput.trim());
+                            }
+                            setNewTagInput('');
+                            setAddingTagParaId(null);
+                          }}
+                          className="inline-flex items-center"
+                        >
+                          <input
+                            autoFocus
+                            type="text"
+                            value={newTagInput}
+                            onChange={(e) => setNewTagInput(e.target.value)}
+                            onBlur={() => setAddingTagParaId(null)}
+                            placeholder="输入标签…"
+                            className="w-20 h-6 px-2 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] focus:outline-none"
+                          />
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setAddingTagParaId(p.id)}
+                          title="添加标签"
+                          className="h-6 px-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-0.5 transition-colors"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>标签</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setComposer({
+                            mode: 'create',
+                            paragraphId: p.id,
+                            quote: (p.originalText || '').slice(0, 60),
+                            note: '',
+                            color: 'blue',
+                            tagsInput: p.topicTags[0] || '',
+                          })
+                        }
+                        className="h-6 px-2 rounded-lg text-slate-500 hover:text-[#1D4ED8] hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
+                      >
+                        <MessageSquarePlus className="w-3 h-3" />
+                        <span>批注</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openTranslationEditor(p)}
+                        title={userTranslation ? '编辑本段自译文' : '在右侧为本段添加白话译文'}
+                        className={`h-6 px-2 rounded-lg flex items-center gap-1 transition-colors ${
+                          userTranslation
+                            ? 'text-teal-700 dark:text-teal-300 bg-teal-50/80 dark:bg-teal-950/40 font-medium'
+                            : 'text-slate-500 hover:text-teal-700 dark:hover:text-teal-300 hover:bg-slate-100/80 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Languages className="w-3 h-3" />
+                        <span>{userTranslation ? '改译文' : '译文'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEntityComposer(
+                            createEmptyEntityDraft({
+                              paragraphId: p.id,
+                              category: 'person',
+                              domainMode: guessBookDomainMode(book),
+                            })
+                          )
+                        }
+                        title="为本段人物或地点添加释义卡片"
+                        className="h-6 px-2 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
+                      >
+                        <User className="w-3 h-3 text-indigo-500" />
+                        <span>标词条</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAskAiForPassage(p.originalText || chapter.chapterTitle, 'deep', undefined, {
+                            paragraphId: p.id,
+                            quote: (p.originalText || chapter.chapterTitle).slice(0, 120),
+                          })
+                        }
+                        className="h-6 px-2 rounded-lg text-slate-500 hover:text-[#1D4ED8] hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
+                      >
+                        <Sparkles className="w-3 h-3 text-[#2563EB]" />
+                        <span>AI 精读</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(
+                            `${p.originalText}\n——${book.title}·${chapter.chapterTitle}`
+                          );
+                          setCopiedParaId(p.id);
+                          setTimeout(() => setCopiedParaId(null), 1500);
+                        }}
+                        title="复制本段"
+                        className="h-6 w-6 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex items-center justify-center transition-colors"
+                      >
+                        {copiedParaId === p.id ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
                     {p.originalText && (
                       <p
                         className={`relative ${inlineSubPara ? 'whitespace-normal' : 'whitespace-pre-wrap'} ${
