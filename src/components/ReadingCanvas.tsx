@@ -2860,9 +2860,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                     addingTagParaId === p.id
                       ? 'flex'
                       : 'hidden group-hover:flex group-focus-within:flex'
-                  } items-center gap-1 absolute -top-3.5 ${
-                    chapterHasSideColumn ? 'lg:right-[42%] right-0' : 'right-0'
-                  } z-20 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-sm px-2 py-0.5 backdrop-blur-xs text-[11px]`}
+                  } items-center gap-1 absolute -top-3.5 lg:right-[42%] right-0 z-20 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-sm px-2 py-0.5 backdrop-blur-xs text-[11px]`}
                 >
                   <button
                     type="button"
@@ -2996,21 +2994,13 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                   </button>
                 </div>
 
-                {/* Uniform Grid Across Entire Chapter — each paragraph and its own notes stay paired */}
-                <div
-                  className={`grid items-stretch ${
-                    chapterHasSideColumn
-                      ? 'grid-cols-1 lg:grid-cols-12'
-                      : 'grid-cols-1 max-w-3xl'
-                  }`}
-                >
+                {/* Uniform Grid Across Entire Chapter — always reserve side column so prose width never shifts */}
+                <div className="grid items-stretch grid-cols-1 lg:grid-cols-12">
                   {/* LEFT ZONE: Classical Literary Serif Prose + EPUB Illustrations */}
                   <div
                     data-para-source={p.id}
                     onMouseUp={() => handleMouseUp(p.id)}
-                    className={`font-classical text-slate-900 dark:text-slate-100 select-text ${fontSizeClass} ${
-                      chapterHasSideColumn ? 'lg:col-span-7 lg:pr-7' : ''
-                    }`}
+                    className={`font-classical text-slate-900 dark:text-slate-100 select-text ${fontSizeClass} lg:col-span-7 lg:pr-7`}
                   >
                     {p.originalText && (
                       <p
@@ -3154,13 +3144,14 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                   </div>
 
                   {/* RIGHT ZONE: Paired translation & fanned annotation stack for THIS paragraph */}
-                  {chapterHasSideColumn && (
-                    <div
-                      data-para-side={p.id}
-                      className={`lg:col-span-5 lg:pl-7 lg:border-l lg:border-slate-200/70 dark:lg:border-slate-800/80 font-sans ${
-                        hasSideItems ? 'mt-2.5 lg:mt-0 space-y-2' : ''
-                      }`}
-                    >
+                  <div
+                    data-para-side={p.id}
+                    className={`lg:col-span-5 lg:pl-7 font-sans ${
+                      chapterHasSideColumn
+                        ? 'lg:border-l lg:border-slate-200/70 dark:lg:border-slate-800/80'
+                        : 'hidden lg:block'
+                    } ${hasSideItems ? 'mt-2.5 lg:mt-0 space-y-2' : ''}`}
+                  >
                       {isEditingTr ? (
                         <div
                           onClick={(e) => e.stopPropagation()}
@@ -3292,8 +3283,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                       {stackedSideEntries.length > 0 && (
                         <ParagraphCardStack items={stackedSideEntries} />
                       )}
-                    </div>
-                  )}
+                  </div>
                 </div>
               </article>
             );
