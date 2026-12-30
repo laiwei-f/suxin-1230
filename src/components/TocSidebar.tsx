@@ -7,6 +7,7 @@ import {
   Flag,
   Heart,
   Library,
+  LocateFixed,
   Pencil,
   Search,
 } from 'lucide-react';
@@ -183,14 +184,20 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
   const [filterKeyPlot, setFilterKeyPlot] = useState(false);
   const [filterInterested, setFilterInterested] = useState(false);
   const [matchAllMarkers, setMatchAllMarkers] = useState(false);
+  const [autoTrack, setAutoTrack] = useState(true);
+  const [localRevealToken, setLocalRevealToken] = useState(0);
+  const [isActiveVisible, setIsActiveVisible] = useState(true);
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
   const [collapsedVols, setCollapsedVols] = useState<Record<string, boolean>>({});
   const [collapsedSecs, setCollapsedSecs] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const activeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const visibilityRafRef = useRef<number | null>(null);
   const prevRevealTokenRef = useRef(revealToken);
+  const prevLocalRevealTokenRef = useRef(0);
   const pendingScrollModeRef = useRef<'center' | 'nearest' | null>('center');
+  const pendingSmoothScrollRef = useRef(false);
   const lastTrackedTargetRef = useRef<string>('');
 
   const activeBook = useMemo(
@@ -398,16 +405,30 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
     return result;
   }, [activeBook, currentChapterId, tocModel]);
 
-  // Clear search filter on jump back from mind map/entity card/search, expand ancestors, and queue scroll
+  // Clear search filter on jump back or manual locate, expand ancestors, and queue scroll
   useEffect(() => {
-    const isJumpReveal = revealToken !== prevRevealTokenRef.current;
+    const isExternalJump = revealToken !== prevRevealTokenRef.current;
     prevRevealTokenRef.current = revealToken;
+    const isManualLocate = localRevealToken !== prevLocalRevealTokenRef.current;
+    prevLocalRevealTokenRef.current = localRevealToken;
+    const isJumpReveal = isExternalJump || isManualLocate;
 
-    if (isJumpReveal && (tocModel.mode === 'search' || tocModel.mode === 'marked')) {
+    const activeHiddenInFilteredList =
+      (tocModel.mode === 'search' || tocModel.mode === 'marked') &&
+      !tocModel.searchMatches.some((ch) => ch.id === currentChapterId);
+
+    if (isJumpReveal && activeHiddenInFilteredList) {
       pendingScrollModeRef.current = 'center';
+      pendingSmoothScrollRef.current = isManualLocate;
       setTocFilter('');
       setFilterKeyPlot(false);
       setFilterInterested(false);
+      return;
+    }
+
+    if (isManualLocate && (tocModel.mode === 'search' || tocModel.mode === 'marked')) {
+      pendingScrollModeRef.current = 'center';
+      pendingSmoothScrollRef.current = true;
       return;
     }
 
@@ -415,12 +436,21 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
       return;
     }
 
-    const targetKey = `${activeBook?.id || currentBookId}::${currentChapterId}::${revealToken}`;
+    const targetKey = `${activeBook?.id || currentBookId}::${currentChapterId}::${revealToken}::${localRevealToken}`;
     if (targetKey === lastTrackedTargetRef.current && !isJumpReveal) {
       return;
     }
     lastTrackedTargetRef.current = targetKey;
-    pendingScrollModeRef.current = isJumpReveal || revealToken > 0 ? 'center' : 'nearest';
+
+    const forceReveal = isJumpReveal || pendingScrollModeRef.current === 'center';
+    if (!forceReveal && !autoTrack) {
+      return;
+    }
+
+    pendingScrollModeRef.current = isJumpReveal || revealToken > 0 || autoTrack || forceReveal ? 'center' : 'nearest';
+    if (isManualLocate) {
+      pendingSmoothScrollRef.current = true;
+    }
 
     if (activeAncestors.volumeId) {
       const volId = activeAncestors.volumeId;
@@ -442,7 +472,78 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
         return next;
       });
     }
-  }, [activeAncestors, activeBook?.id, currentBookId, currentChapterId, revealToken, tocModel.mode]);
+  }, [
+    activeAncestors,
+    activeBook?.id,
+    autoTrack,
+    currentBookId,
+    currentChapterId,
+    localRevealToken,
+    revealToken,
+    tocModel.mode,
+    tocModel.searchMatches,
+  ]);
+
+  // Measure whether the active chapter button is currently visible inside the TOC viewport
+  const updateActiveVisibility = () => {
+    const container = scrollContainerRef.current;
+    const btn = activeBtnRef.current;
+    if (!container || !currentChapterId) {
+      setIsActiveVisible(true);
+      return;
+    }
+    if (!btn) {
+      setIsActiveVisible(false);
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const bRect = btn.getBoundingClientRect();
+    if (cRect.height <= 0) {
+      setIsActiveVisible(true);
+      return;
+    }
+    const visible = bRect.bottom > cRect.top + 8 && bRect.top < cRect.bottom - 8;
+    setIsActiveVisible(visible);
+  };
+
+  useEffect(() => {
+    const rafId = requestAnimationFrame(updateActiveVisibility);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    currentBookId,
+    currentChapterId,
+    tocModel,
+    expandedGroups,
+    collapsedVols,
+    collapsedSecs,
+    activeBook?.chapters.length,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (visibilityRafRef.current !== null) {
+        cancelAnimationFrame(visibilityRafRef.current);
+      }
+    };
+  }, []);
+
+  const handleLocateCurrentChapter = () => {
+    setHoverPreview(null);
+    setLocalRevealToken((v) => v + 1);
+  };
+
+  const handleToggleTrackButton = () => {
+    if (!autoTrack) {
+      setAutoTrack(true);
+      handleLocateCurrentChapter();
+      return;
+    }
+    if (!isActiveVisible) {
+      handleLocateCurrentChapter();
+      return;
+    }
+    setAutoTrack(false);
+  };
 
   // After ancestors expand & active button mounts, scroll strictly inside the TOC list container
   useEffect(() => {
@@ -452,6 +553,7 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
     const btn = activeBtnRef.current;
     if (!container || !btn) return;
 
+    const useSmooth = pendingSmoothScrollRef.current;
     const rafId = requestAnimationFrame(() => {
       const liveContainer = scrollContainerRef.current;
       const liveBtn = activeBtnRef.current;
@@ -462,9 +564,16 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
       if (cRect.height <= 0) return;
 
       const isOutOfView = bRect.top < cRect.top + 8 || bRect.bottom > cRect.bottom - 8;
-      if (mode === 'center' && isOutOfView) {
-        liveContainer.scrollTop +=
-          bRect.top - cRect.top - (cRect.height - bRect.height) / 2;
+      if (mode === 'center' && (isOutOfView || useSmooth)) {
+        const targetTop =
+          liveContainer.scrollTop +
+          bRect.top -
+          cRect.top -
+          (cRect.height - bRect.height) / 2;
+        liveContainer.scrollTo({
+          top: Math.max(0, targetTop),
+          behavior: useSmooth ? 'smooth' : 'auto',
+        });
       } else if (mode === 'nearest') {
         if (bRect.top < cRect.top + 8) {
           liveContainer.scrollTop += bRect.top - cRect.top - 12;
@@ -473,6 +582,8 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
         }
       }
       pendingScrollModeRef.current = null;
+      pendingSmoothScrollRef.current = false;
+      requestAnimationFrame(updateActiveVisibility);
     });
 
     return () => cancelAnimationFrame(rafId);
@@ -480,6 +591,7 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
     currentBookId,
     currentChapterId,
     revealToken,
+    localRevealToken,
     tocModel.mode,
     expandedGroups,
     collapsedVols,
@@ -684,23 +796,45 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
         </div>
 
         <div className="space-y-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={tocFilter}
-              onChange={(e) => setTocFilter(e.target.value)}
-              placeholder={
-                filterKeyPlot && filterInterested
-                  ? '筛选关键剧情与感兴趣…'
-                  : filterKeyPlot
-                    ? '筛选关键剧情…'
-                    : filterInterested
-                      ? '筛选感兴趣章节…'
-                      : '定位章节或简介…'
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={tocFilter}
+                onChange={(e) => setTocFilter(e.target.value)}
+                placeholder={
+                  filterKeyPlot && filterInterested
+                    ? '筛选关键剧情与感兴趣…'
+                    : filterKeyPlot
+                      ? '筛选关键剧情…'
+                      : filterInterested
+                        ? '筛选感兴趣章节…'
+                        : '定位章节或简介…'
+                }
+                className="w-full h-8 pl-8 pr-3 rounded-xl bg-[#F7F8FA] dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleTrackButton}
+              aria-pressed={autoTrack}
+              aria-label="锁定追踪本章"
+              title={
+                !autoTrack
+                  ? '开启锁定追踪并定位到本章'
+                  : !isActiveVisible
+                    ? '立即定位到当前章（锁定追踪中）'
+                    : '锁定追踪本章已开启（点击关闭自动跟随）'
               }
-              className="w-full h-8 pl-8 pr-3 rounded-xl bg-[#F7F8FA] dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-            />
+              className={`h-8 w-8 rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+                autoTrack
+                  ? 'bg-[#EEF4FF] dark:bg-blue-950/60 border-blue-200/80 dark:border-blue-800/70 text-[#1D4ED8] dark:text-blue-400 hover:bg-blue-100/80 dark:hover:bg-blue-900/60'
+                  : 'bg-[#F7F8FA] dark:bg-slate-800/80 border-transparent text-slate-400 hover:text-[#1D4ED8] dark:hover:text-blue-400 hover:bg-[#EEF4FF]/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+            </button>
           </div>
 
           {onEditChapterMarker && (
@@ -794,13 +928,20 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
       </div>
 
       {/* Hierarchical Chapter Tree */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={() => {
-          if (hoverPreview) setHoverPreview(null);
-        }}
-        className="flex-1 overflow-y-auto p-2.5 space-y-1"
-      >
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollContainerRef}
+          onScroll={() => {
+            if (hoverPreview) setHoverPreview(null);
+            if (visibilityRafRef.current === null) {
+              visibilityRafRef.current = requestAnimationFrame(() => {
+                visibilityRafRef.current = null;
+                updateActiveVisibility();
+              });
+            }
+          }}
+          className="flex-1 overflow-y-auto p-2.5 space-y-1"
+        >
         {tocModel.mode === 'empty' && (
           <div className="py-10 text-center text-xs text-slate-400">
             未找到匹配篇目
@@ -987,6 +1128,20 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
               </div>
             );
           })
+        )}
+      </div>
+
+        {!isActiveVisible && activeBook && currentChapterId && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-3">
+            <button
+              type="button"
+              onClick={handleLocateCurrentChapter}
+              className="pointer-events-auto h-7 px-3 rounded-full bg-white/95 dark:bg-slate-800/95 backdrop-blur-md border border-blue-200/90 dark:border-blue-700/80 text-[11px] font-medium text-[#1D4ED8] dark:text-blue-300 shadow-lg hover:bg-[#EEF4FF] dark:hover:bg-blue-950/80 inline-flex items-center gap-1.5 transition-all"
+            >
+              <LocateFixed className="w-3 h-3 shrink-0" />
+              <span>回到本章</span>
+            </button>
+          </div>
         )}
       </div>
 

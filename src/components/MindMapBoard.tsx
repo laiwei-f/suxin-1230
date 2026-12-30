@@ -101,11 +101,11 @@ const LEAF_COLOR_STYLE: Record<
     stroke: '#10B981',
   },
   rose: {
-    border: 'border-rose-200 dark:border-rose-800/70',
-    bg: 'bg-rose-50/85 dark:bg-rose-950/35',
-    bar: 'bg-rose-500',
-    label: 'text-rose-700 dark:text-rose-300',
-    stroke: '#F43F5E',
+    border: 'border-[#cd7195]/45 dark:border-[#cd7195]/50',
+    bg: 'bg-[#fbf4f7] dark:bg-[#24161c]',
+    bar: 'bg-[#cd7195]',
+    label: 'text-[#9e4c6d] dark:text-[#e2a8bf]',
+    stroke: '#cd7195',
   },
 };
 

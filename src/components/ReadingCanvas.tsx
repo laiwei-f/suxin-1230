@@ -238,14 +238,14 @@ const COLOR_STYLES: Record<
     quoteBorder: 'border-emerald-300 dark:border-emerald-700',
   },
   rose: {
-    label: '珊瑚红',
-    mark: 'bg-rose-200/60 dark:bg-rose-700/45 text-slate-900 dark:text-rose-100 rounded px-0.5',
-    markActive: 'ring-2 ring-rose-500/80 bg-rose-200/90 dark:bg-rose-600/60',
-    card: 'bg-[#FFF3F5] dark:bg-[#271319] border-rose-200/90 dark:border-rose-800/70',
-    dot: 'bg-rose-500',
-    badge: 'text-rose-700 dark:text-rose-300',
-    stroke: '#E11D48',
-    quoteBorder: 'border-rose-300 dark:border-rose-700',
+    label: '烟玫瑰',
+    mark: 'bg-[#cd7195]/28 dark:bg-[#cd7195]/32 text-slate-900 dark:text-[#f5dce6] rounded px-0.5',
+    markActive: 'ring-2 ring-[#cd7195]/85 bg-[#cd7195]/42 dark:bg-[#cd7195]/45',
+    card: 'bg-[#fbf4f7] dark:bg-[#24161c] border-[#cd7195]/40 dark:border-[#cd7195]/45',
+    dot: 'bg-[#cd7195]',
+    badge: 'text-[#9e4c6d] dark:text-[#e2a8bf]',
+    stroke: '#cd7195',
+    quoteBorder: 'border-[#cd7195]/55 dark:border-[#cd7195]/60',
   },
 };
 
