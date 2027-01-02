@@ -1,7 +1,8 @@
 import { isTauriRuntime } from './apiClient';
 import { readDesktopJsonOptional, writeDesktopJson } from './tauriStorage';
 
-export type GraphLayoutMode = 'force' | 'circle' | 'radial';
+export type GraphLayoutMode = 'force' | 'circle' | 'radial' | 'genealogy';
+export type GraphEdgeStyle = 'ortho' | 'curve';
 
 export interface GraphNodePosition {
   x: number;
@@ -30,6 +31,10 @@ export interface GraphLayoutState {
   relationFilter: string;
   showIsolated: boolean;
   showGhostNodes: boolean;
+  edgeStyle?: GraphEdgeStyle;
+  mergeEquivalent?: boolean;
+  showClusters?: boolean;
+  quietLabels?: boolean;
   zoom: number;
   pan: { x: number; y: number };
   positions: Record<string, GraphNodePosition>;
@@ -56,7 +61,11 @@ const DESKTOP_LAYOUTS_FILE = 'character_graph_layouts.json';
 const MAX_SNAPSHOTS_PER_BOOK = 30;
 
 function isValidMode(val: unknown): val is GraphLayoutMode {
-  return val === 'force' || val === 'circle' || val === 'radial';
+  return val === 'force' || val === 'circle' || val === 'radial' || val === 'genealogy';
+}
+
+function isValidEdgeStyle(val: unknown): val is GraphEdgeStyle {
+  return val === 'ortho' || val === 'curve';
 }
 
 function sanitizePositions(raw: unknown): Record<string, GraphNodePosition> {
@@ -147,6 +156,10 @@ function sanitizeLayoutState(raw: unknown): GraphLayoutState | undefined {
         : 'all',
     showIsolated: typeof obj.showIsolated === 'boolean' ? obj.showIsolated : true,
     showGhostNodes: typeof obj.showGhostNodes === 'boolean' ? obj.showGhostNodes : true,
+    ...(isValidEdgeStyle(obj.edgeStyle) ? { edgeStyle: obj.edgeStyle } : {}),
+    ...(typeof obj.mergeEquivalent === 'boolean' ? { mergeEquivalent: obj.mergeEquivalent } : {}),
+    ...(typeof obj.showClusters === 'boolean' ? { showClusters: obj.showClusters } : {}),
+    ...(typeof obj.quietLabels === 'boolean' ? { quietLabels: obj.quietLabels } : {}),
     zoom,
     pan: { x: panX, y: panY },
     positions,
@@ -337,7 +350,14 @@ export function roundPositions(
 }
 
 export function buildNextSnapshotName(existing: GraphLayoutSnapshot[], layoutMode: GraphLayoutMode): string {
-  const modeLabel = layoutMode === 'circle' ? '环形' : layoutMode === 'radial' ? '中心' : '力导';
+  const modeLabel =
+    layoutMode === 'circle'
+      ? '环形'
+      : layoutMode === 'radial'
+        ? '中心'
+        : layoutMode === 'genealogy'
+          ? '世系'
+          : '力导';
   const used = new Set(existing.map((s) => s.name));
   for (let i = 1; i <= 99; i++) {
     const candidate = `${modeLabel}快照 ${i}`;
@@ -359,5 +379,6 @@ export function formatSnapshotTime(ts: number): string {
 export function getLayoutModeLabel(mode: GraphLayoutMode): string {
   if (mode === 'circle') return '环形';
   if (mode === 'radial') return '中心';
+  if (mode === 'genealogy') return '世系';
   return '力导';
 }

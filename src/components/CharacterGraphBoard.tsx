@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   Edit3,
@@ -20,6 +21,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   User,
@@ -34,6 +36,7 @@ import {
   getLayoutModeLabel,
   GraphEdgeRouteOverride,
   GraphEdgeRouteShape,
+  GraphEdgeStyle,
   GraphLayoutMode,
   GraphLayoutSnapshot,
   GraphLayoutState,
@@ -135,6 +138,7 @@ interface GraphNode {
   deathText: string;
   calLabel: string;
   experiences: EntityExperienceItem[];
+  mergedMembers?: GraphNode[];
 }
 
 interface GraphEdge {
@@ -489,6 +493,424 @@ function computeRadialLayout(
   }
   resolveNodeOverlaps(nodes, pos, 48, 44);
   return pos;
+}
+
+const GENEALOGY_JUNIOR_RE =
+  /(子|儿|女|儿女|子女|孙|曾孙|玄孙|重孙|外孙|侄|外甥|甥|徒|弟子|学生|门生|门客|下属|属下|臣|部下|仆|侍|随从|婢|奴|晚辈|后辈)/;
+const GENEALOGY_SENIOR_RE =
+  /(父|母|父亲|母亲|爸|妈|祖父|祖母|外祖|爷|奶|太祖|高祖|曾祖|叔|伯|姑|舅|姨|岳父|岳母|公公|婆婆|师父|师傅|老师|恩师|导师|师尊|君|主|主人|上司|领导|长官|前辈|长辈|监护)/;
+
+function classifyGenealogyRole(rawLabel?: string): 'senior' | 'junior' | 'same' {
+  if (!rawLabel) return 'same';
+  const cleaned = rawLabel.split(/[\/／、\s]+/)[0]?.trim() || '';
+  if (!cleaned) return 'same';
+  if (isCombinedPairRelationType(cleaned) || isSymmetricRelationType(cleaned) || isEquivalenceRelationType(cleaned)) {
+    return 'same';
+  }
+  if (/^(兄|弟|姐|妹|长兄|长姐|表兄|表弟|表姐|表妹|堂兄|堂弟|堂姐|堂妹|师兄|师弟|师姐|师妹)$/.test(cleaned)) {
+    return 'same';
+  }
+  if (/^师$/.test(cleaned) || GENEALOGY_SENIOR_RE.test(cleaned)) {
+    // Guard against compound junior labels containing "师" like "师弟" (handled above) or "母" in "岳母" (still senior)
+    return 'senior';
+  }
+  if (GENEALOGY_JUNIOR_RE.test(cleaned)) {
+    return 'junior';
+  }
+  return 'same';
+}
+
+function computeGenealogyLayout(
+  nodes: GraphNode[],
+  edges: GraphEdge[]
+): Record<string, { x: number; y: number }> {
+  const pos: Record<string, { x: number; y: number }> = {};
+  if (nodes.length === 0) return pos;
+
+  const connectedIds = new Set<string>();
+  const rankConstraints: { upper: string; lower: string }[] = [];
+  const samePairs: [string, string][] = [];
+  const adj = new Map<string, Set<string>>();
+  for (const n of nodes) adj.set(n.id, new Set());
+
+  for (const e of edges) {
+    connectedIds.add(e.sourceId);
+    connectedIds.add(e.targetId);
+    adj.get(e.sourceId)?.add(e.targetId);
+    adj.get(e.targetId)?.add(e.sourceId);
+
+    if (e.isEquivalence) {
+      samePairs.push([e.sourceId, e.targetId]);
+      continue;
+    }
+
+    const srcRole = e.sourceEndInferred ? undefined : e.sourceEndLabel;
+    const tgtRole = e.targetEndInferred ? undefined : e.targetEndLabel;
+    const srcKind = classifyGenealogyRole(srcRole ?? e.sourceEndLabel);
+    const tgtKind = classifyGenealogyRole(tgtRole ?? e.targetEndLabel);
+
+    // Remember: "sourceEndLabel" means sourceId IS targetId's [sourceEndLabel].
+    if (srcKind === 'senior' || tgtKind === 'junior') {
+      rankConstraints.push({ upper: e.sourceId, lower: e.targetId });
+    } else if (srcKind === 'junior' || tgtKind === 'senior') {
+      rankConstraints.push({ upper: e.targetId, lower: e.sourceId });
+    } else {
+      samePairs.push([e.sourceId, e.targetId]);
+    }
+  }
+
+  const connectedNodes = nodes.filter((n) => connectedIds.has(n.id));
+  const isolatedNodes = nodes.filter((n) => !connectedIds.has(n.id));
+
+  const level = new Map<string, number>();
+  for (const n of connectedNodes) level.set(n.id, 0);
+
+  // Iterative relaxation with bounds so cycles never diverge
+  for (let pass = 0; pass < 24; pass++) {
+    let changed = false;
+    for (const c of rankConstraints) {
+      const lu = level.get(c.upper) ?? 0;
+      const ll = level.get(c.lower) ?? 0;
+      if (ll <= lu) {
+        const nextL = Math.min(8, lu + 1);
+        if (nextL !== ll) {
+          level.set(c.lower, nextL);
+          changed = true;
+        }
+      }
+    }
+    // Gently pull same-tier pairs (spouses / siblings / equiv) toward equal rank if neither is pushed lower
+    if (pass % 2 === 1) {
+      for (const [a, b] of samePairs) {
+        const la = level.get(a) ?? 0;
+        const lb = level.get(b) ?? 0;
+        if (Math.abs(la - lb) > 0) {
+          const avg = Math.max(la, lb);
+          // Only pull up the higher one when it doesn't have an explicit senior constraint? Keep conservative.
+          if (la < lb) {
+            level.set(a, avg);
+            changed = true;
+          } else {
+            level.set(b, avg);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Group into tiers
+  const tierMap = new Map<number, GraphNode[]>();
+  for (const n of connectedNodes) {
+    const lv = level.get(n.id) ?? 0;
+    if (!tierMap.has(lv)) tierMap.set(lv, []);
+    tierMap.get(lv)!.push(n);
+  }
+  const tierKeys = Array.from(tierMap.keys()).sort((a, b) => a - b);
+
+  // Initial sort by degree descending inside each tier
+  for (const k of tierKeys) {
+    tierMap.get(k)!.sort((a, b) => b.degree - a.degree || a.name.localeCompare(b.name, 'zh-CN'));
+  }
+
+  // Barycenter sweeps to reduce crossings
+  const orderIdx = new Map<string, number>();
+  const syncOrder = () => {
+    for (const k of tierKeys) {
+      tierMap.get(k)!.forEach((n, i) => orderIdx.set(n.id, i));
+    }
+  };
+  syncOrder();
+
+  for (let sweep = 0; sweep < 4; sweep++) {
+    const keys = sweep % 2 === 0 ? tierKeys : [...tierKeys].reverse();
+    for (const k of keys) {
+      const row = tierMap.get(k)!;
+      const scores = new Map<string, number>();
+      row.forEach((n, fallbackIdx) => {
+        const neighbors = Array.from(adj.get(n.id) || []);
+        const valid = neighbors
+          .filter((nb) => level.get(nb) !== k && orderIdx.has(nb))
+          .map((nb) => orderIdx.get(nb)!);
+        if (valid.length > 0) {
+          scores.set(n.id, valid.reduce((s, v) => s + v, 0) / valid.length);
+        } else {
+          scores.set(n.id, fallbackIdx);
+        }
+      });
+      row.sort((a, b) => (scores.get(a.id) ?? 0) - (scores.get(b.id) ?? 0));
+      row.forEach((n, i) => orderIdx.set(n.id, i));
+    }
+  }
+
+  const xGap = NODE_W + 68;
+  const yGap = NODE_H + 112;
+  const totalTiers = tierKeys.length;
+  const yStart = -((Math.max(1, totalTiers) - 1) * yGap) / 2;
+
+  tierKeys.forEach((k, ti) => {
+    const row = tierMap.get(k)!;
+    const rowWidth = (row.length - 1) * xGap;
+    const y = Math.round(yStart + ti * yGap);
+    row.forEach((n, ci) => {
+      pos[n.id] = {
+        x: Math.round(-rowWidth / 2 + ci * xGap),
+        y,
+      };
+    });
+  });
+
+  if (isolatedNodes.length > 0) {
+    const cols = Math.max(3, Math.ceil(Math.sqrt(isolatedNodes.length * 1.6)));
+    const gridW = (Math.min(cols, isolatedNodes.length) - 1) * (NODE_W + 40);
+    const baseY = connectedNodes.length > 0 ? Math.round(yStart + totalTiers * yGap + 40) : 0;
+    isolatedNodes.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      pos[n.id] = {
+        x: Math.round(-gridW / 2 + col * (NODE_W + 40)),
+        y: Math.round(baseY + row * (NODE_H + 40)),
+      };
+    });
+  }
+
+  resolveNodeOverlaps(nodes, pos, 44, 48);
+  return pos;
+}
+
+interface ClusterHull {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fill: string;
+  stroke: string;
+  textColor: string;
+}
+
+const CLUSTER_PALETTE = [
+  { fill: 'rgba(99, 102, 241, 0.04)', stroke: 'rgba(99, 102, 241, 0.24)', text: '#6366F1' },
+  { fill: 'rgba(205, 113, 149, 0.045)', stroke: 'rgba(205, 113, 149, 0.26)', text: '#B85C80' },
+  { fill: 'rgba(16, 185, 129, 0.04)', stroke: 'rgba(16, 185, 129, 0.22)', text: '#059669' },
+  { fill: 'rgba(217, 119, 6, 0.04)', stroke: 'rgba(217, 119, 6, 0.22)', text: '#B45309' },
+];
+
+function computeClusterHulls(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  positions: Record<string, { x: number; y: number }>,
+  nodeW: number,
+  nodeH: number
+): ClusterHull[] {
+  if (nodes.length < 3) return [];
+  const adj = new Map<string, Set<string>>();
+  const nodeMap = new Map<string, GraphNode>();
+  for (const n of nodes) {
+    adj.set(n.id, new Set());
+    nodeMap.set(n.id, n);
+  }
+  for (const e of edges) {
+    adj.get(e.sourceId)?.add(e.targetId);
+    adj.get(e.targetId)?.add(e.sourceId);
+  }
+
+  const visited = new Set<string>();
+  const comps: GraphNode[][] = [];
+  for (const n of nodes) {
+    if (visited.has(n.id)) continue;
+    const queue = [n.id];
+    visited.add(n.id);
+    const group: GraphNode[] = [];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const cn = nodeMap.get(cur);
+      if (cn) group.push(cn);
+      for (const nxt of adj.get(cur) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    if (group.length >= 3) {
+      comps.push(group);
+    }
+  }
+
+  comps.sort((a, b) => b.length - a.length);
+  return comps.map((group, idx) => {
+    const pts = group.map((n) => positions[n.id] || { x: 0, y: 0 });
+    const minX = Math.min(...pts.map((p) => p.x)) - nodeW / 2 - 42;
+    const maxX = Math.max(...pts.map((p) => p.x)) + nodeW / 2 + 42;
+    const minY = Math.min(...pts.map((p) => p.y)) - nodeH / 2 - 44;
+    const maxY = Math.max(...pts.map((p) => p.y)) + nodeH / 2 + 34;
+    const hub = [...group].sort((a, b) => b.degree - a.degree)[0];
+    const pal = CLUSTER_PALETTE[idx % CLUSTER_PALETTE.length];
+    const hubShort = hub.name.length > 5 ? `${hub.name.slice(0, 5)}…` : hub.name;
+    return {
+      id: `cluster-${hub.id}-${group.length}`,
+      label: `${hubShort}等 · ${group.length} 人`,
+      x: Math.round(minX),
+      y: Math.round(minY),
+      width: Math.round(maxX - minX),
+      height: Math.round(maxY - minY),
+      fill: pal.fill,
+      stroke: pal.stroke,
+      textColor: pal.text,
+    };
+  });
+}
+
+interface CrossingGap {
+  x: number;
+  y: number;
+  overIsHorz: boolean;
+}
+
+function computeOrthoCrossings(
+  edges: GraphEdge[],
+  routes: Map<string, EdgeRoute>
+): Map<string, CrossingGap[]> {
+  type Seg = {
+    edgeIdx: number;
+    edgeId: string;
+    isHorz: boolean;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  };
+  const segs: Seg[] = [];
+  edges.forEach((edge, edgeIdx) => {
+    const route = routes.get(edge.id);
+    if (!route || route.points.length < 2) return;
+    for (let i = 0; i < route.points.length - 1; i++) {
+      const a = route.points[i];
+      const b = route.points[i + 1];
+      if (Math.abs(a.y - b.y) < 1 && Math.abs(b.x - a.x) > 12) {
+        segs.push({ edgeIdx, edgeId: edge.id, isHorz: true, x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      } else if (Math.abs(a.x - b.x) < 1 && Math.abs(b.y - a.y) > 12) {
+        segs.push({ edgeIdx, edgeId: edge.id, isHorz: false, x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+    }
+  });
+
+  const out = new Map<string, CrossingGap[]>();
+  const margin = 9;
+  for (let i = 0; i < segs.length; i++) {
+    const s1 = segs[i];
+    for (let j = i + 1; j < segs.length; j++) {
+      const s2 = segs[j];
+      if (s1.edgeId === s2.edgeId || s1.isHorz === s2.isHorz) continue;
+      const h = s1.isHorz ? s1 : s2;
+      const v = s1.isHorz ? s2 : s1;
+      const hMin = Math.min(h.x1, h.x2);
+      const hMax = Math.max(h.x1, h.x2);
+      const vMin = Math.min(v.y1, v.y2);
+      const vMax = Math.max(v.y1, v.y2);
+      const cx = (v.x1 + v.x2) / 2;
+      const cy = (h.y1 + h.y2) / 2;
+      if (cx > hMin + margin && cx < hMax - margin && cy > vMin + margin && cy < vMax - margin) {
+        const topSeg = s1.edgeIdx > s2.edgeIdx ? s1 : s2;
+        const list = out.get(topSeg.edgeId) || [];
+        if (!list.some((g) => Math.hypot(g.x - cx, g.y - cy) < 6)) {
+          list.push({ x: Math.round(cx), y: Math.round(cy), overIsHorz: topSeg.isHorz });
+          out.set(topSeg.edgeId, list);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function evalCubicBezier(
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  p3: { x: number; y: number },
+  t: number
+) {
+  const mt = 1 - t;
+  const a = mt * mt * mt;
+  const b = 3 * mt * mt * t;
+  const c = 3 * mt * t * t;
+  const d = t * t * t;
+  return {
+    x: Math.round(a * p0.x + b * p1.x + c * p2.x + d * p3.x),
+    y: Math.round(a * p0.y + b * p1.y + c * p2.y + d * p3.y),
+  };
+}
+
+function sideNormal(side: NodeSide): { x: number; y: number } {
+  if (side === 'left') return { x: -1, y: 0 };
+  if (side === 'right') return { x: 1, y: 0 };
+  if (side === 'top') return { x: 0, y: -1 };
+  return { x: 0, y: 1 };
+}
+
+function computeCurveEdgeRoutes(
+  edges: GraphEdge[],
+  positions: Record<string, { x: number; y: number }>,
+  nodeW: number,
+  nodeH: number,
+  overrides?: Record<string, GraphEdgeRouteOverride>
+): Map<string, EdgeRoute> {
+  const map = new Map<string, EdgeRoute>();
+  for (const edge of edges) {
+    const posA = positions[edge.sourceId];
+    const posB = positions[edge.targetId];
+    if (!posA || !posB) continue;
+    const ov = overrides?.[edge.id];
+    const dx = posB.x - posA.x;
+    const dy = posB.y - posA.y;
+    let sideA: NodeSide =
+      ov?.sideA ||
+      (Math.abs(dx) >= Math.abs(dy) * 0.9 ? (dx >= 0 ? 'right' : 'left') : dy >= 0 ? 'bottom' : 'top');
+    let sideB: NodeSide =
+      ov?.sideB ||
+      (Math.abs(dx) >= Math.abs(dy) * 0.9 ? (dx >= 0 ? 'left' : 'right') : dy >= 0 ? 'top' : 'bottom');
+    const startOffset = ov?.startOffset ?? 0;
+    const endOffset = ov?.endOffset ?? 0;
+
+    const p0 = getPortPoint(posA, sideA, startOffset, nodeW, nodeH);
+    const p3 = getPortPoint(posB, sideB, endOffset, nodeW, nodeH);
+    const nA = sideNormal(sideA);
+    const nB = sideNormal(sideB);
+    const dist = Math.hypot(p3.x - p0.x, p3.y - p0.y);
+    const tension = Math.max(42, Math.min(180, dist * 0.36));
+
+    // Slight gentle curve bowing if ports face directly horizontally/vertically
+    const p1 = { x: Math.round(p0.x + nA.x * tension), y: Math.round(p0.y + nA.y * tension) };
+    const p2 = { x: Math.round(p3.x + nB.x * tension), y: Math.round(p3.y + nB.y * tension) };
+    const mid = evalCubicBezier(p0, p1, p2, p3, 0.5);
+    const srcPt = evalCubicBezier(p0, p1, p2, p3, 0.2);
+    const tgtPt = evalCubicBezier(p0, p1, p2, p3, 0.8);
+
+    const d = `M ${p0.x} ${p0.y} C ${p1.x} ${p1.y}, ${p2.x} ${p2.y}, ${p3.x} ${p3.y}`;
+    map.set(edge.id, {
+      ax: p0.x,
+      ay: p0.y,
+      bx: p3.x,
+      by: p3.y,
+      lx: mid.x,
+      ly: mid.y,
+      shape: ov?.shape || 'HZ',
+      sideA,
+      sideB,
+      startOffset,
+      endOffset,
+      points: [p0, p3],
+      isCustom: Boolean(ov),
+      handles: [],
+      sourceLabelPos: srcPt,
+      targetLabelPos: tgtPt,
+      d,
+    });
+  }
+  return map;
 }
 
 /**
@@ -1906,6 +2328,12 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   const [relationFilter, setRelationFilter] = useState<string>('all');
   const [showIsolated, setShowIsolated] = useState(true);
   const [showGhostNodes, setShowGhostNodes] = useState(true);
+  const [edgeStyle, setEdgeStyle] = useState<GraphEdgeStyle>('ortho');
+  const [mergeEquivalent, setMergeEquivalent] = useState(false);
+  const [showClusters, setShowClusters] = useState(true);
+  const [quietLabels, setQuietLabels] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [isolatedTrayOpen, setIsolatedTrayOpen] = useState(true);
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [edgeOverrides, setEdgeOverrides] = useState<Record<string, GraphEdgeRouteOverride>>({});
   const [hasCustomPos, setHasCustomPos] = useState(false);
@@ -1932,6 +2360,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   const viewportRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const snapshotMenuRef = useRef<HTMLDivElement>(null);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
   const skipNextAutoLayoutRef = useRef(false);
   const initializedBookRef = useRef<string | null>(null);
   const dirtyInSessionRef = useRef(false);
@@ -1986,17 +2415,21 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!snapshotMenuOpen) return;
+    if (!snapshotMenuOpen && !viewMenuOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
-      if (snapshotMenuRef.current && !snapshotMenuRef.current.contains(ev.target as Node)) {
+      if (snapshotMenuOpen && snapshotMenuRef.current && !snapshotMenuRef.current.contains(ev.target as Node)) {
         setSnapshotMenuOpen(false);
         setRenamingSnapshotId(null);
         setConfirmDeleteSnapshotId(null);
+      }
+      if (viewMenuOpen && viewMenuRef.current && !viewMenuRef.current.contains(ev.target as Node)) {
+        setViewMenuOpen(false);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setSnapshotMenuOpen(false);
+        setViewMenuOpen(false);
         setRenamingSnapshotId(null);
         setConfirmDeleteSnapshotId(null);
       }
@@ -2007,7 +2440,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [snapshotMenuOpen]);
+  }, [snapshotMenuOpen, viewMenuOpen]);
 
   // Build full raw graph from book's person entity marks (plus built-in entities & ghost references)
   const rawGraph = useMemo(() => {
@@ -2304,7 +2737,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     };
   }, [activeBook, entityMarks, showGhostNodes]);
 
-  // Apply relation filter & isolated toggle
+  // Apply relation filter, isolated toggle, and optional equivalence stacked-card merging
   const visibleGraph = useMemo(() => {
     const filteredEdges =
       relationFilter === 'all'
@@ -2327,14 +2760,203 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     const finalEdges = filteredEdges.filter(
       (e) => nodeIdSet.has(e.sourceId) && nodeIdSet.has(e.targetId)
     );
-    return { nodes: filteredNodes, edges: finalEdges };
-  }, [rawGraph, relationFilter, showIsolated]);
+
+    if (!mergeEquivalent) {
+      return { nodes: filteredNodes, edges: finalEdges };
+    }
+
+    const equivEdges = finalEdges.filter((e) => e.isEquivalence);
+    if (equivEdges.length === 0) {
+      return { nodes: filteredNodes, edges: finalEdges };
+    }
+
+    // Union-Find over equivalence edges
+    const parent = new Map<string, string>();
+    const find = (x: string): string => {
+      let root = x;
+      while (parent.has(root) && parent.get(root) !== root) {
+        root = parent.get(root)!;
+      }
+      let cur = x;
+      while (cur !== root) {
+        const next = parent.get(cur) || root;
+        parent.set(cur, root);
+        cur = next;
+      }
+      return root;
+    };
+    const union = (a: string, b: string) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent.set(rb, ra);
+    };
+    for (const n of filteredNodes) parent.set(n.id, n.id);
+    for (const e of equivEdges) union(e.sourceId, e.targetId);
+
+    const groups = new Map<string, GraphNode[]>();
+    for (const n of filteredNodes) {
+      const root = find(n.id);
+      if (!groups.has(root)) groups.set(root, []);
+      groups.get(root)!.push(n);
+    }
+
+    const sourceRank = (s: GraphNode['source']) => (s === 'user' ? 3 : s === 'builtin' ? 2 : 1);
+    const repByNodeId = new Map<string, string>();
+    const mergedNodes: GraphNode[] = [];
+    const nodeMap = new Map<string, GraphNode>();
+
+    for (const members of groups.values()) {
+      const sorted = [...members].sort(
+        (a, b) =>
+          sourceRank(b.source) - sourceRank(a.source) ||
+          b.degree - a.degree ||
+          a.name.localeCompare(b.name, 'zh-CN')
+      );
+      const rep = sorted[0];
+      const others = sorted.slice(1);
+      for (const m of sorted) repByNodeId.set(m.id, rep.id);
+      const aliasSet = new Set<string>(rep.aliasNames);
+      for (const o of others) {
+        if (o.name && o.name !== rep.name) aliasSet.add(o.name);
+        for (const a of o.aliasNames) {
+          if (a && a !== rep.name) aliasSet.add(a);
+        }
+      }
+      const cloned: GraphNode = {
+        ...rep,
+        aliasNames: Array.from(aliasSet),
+        degree: 0,
+        ...(others.length > 0 ? { mergedMembers: others } : {}),
+      };
+      mergedNodes.push(cloned);
+      nodeMap.set(cloned.id, cloned);
+    }
+
+    // Remap and coalesce parallel edges
+    type MergedEdgeAcc = {
+      sourceId: string;
+      targetId: string;
+      types: Set<string>;
+      notes: GraphEdge['notes'];
+      sentences: Set<string>;
+      bidirectional: boolean;
+      srcLabels: Set<string>;
+      tgtLabels: Set<string>;
+      srcInferred: boolean;
+      tgtInferred: boolean;
+      centerLabels: Set<string>;
+      color: string;
+      categoryKey: RelationTone;
+    };
+    const mergedEdgeMap = new Map<string, MergedEdgeAcc>();
+
+    for (const e of finalEdges) {
+      if (e.isEquivalence) continue;
+      const ra = repByNodeId.get(e.sourceId) || e.sourceId;
+      const rb = repByNodeId.get(e.targetId) || e.targetId;
+      if (ra === rb) continue;
+      const swapped = ra > rb;
+      const sId = swapped ? rb : ra;
+      const tId = swapped ? ra : rb;
+      const key = `${sId}__${tId}`;
+      const existing = mergedEdgeMap.get(key);
+      const eSrcLbl = swapped ? e.targetEndLabel : e.sourceEndLabel;
+      const eTgtLbl = swapped ? e.sourceEndLabel : e.targetEndLabel;
+      const eSrcInf = swapped ? Boolean(e.targetEndInferred) : Boolean(e.sourceEndInferred);
+      const eTgtInf = swapped ? Boolean(e.sourceEndInferred) : Boolean(e.targetEndInferred);
+
+      if (!existing) {
+        mergedEdgeMap.set(key, {
+          sourceId: sId,
+          targetId: tId,
+          types: new Set(e.types),
+          notes: [...e.notes],
+          sentences: new Set(e.summarySentences),
+          bidirectional: e.bidirectional,
+          srcLabels: new Set(eSrcLbl ? [eSrcLbl] : []),
+          tgtLabels: new Set(eTgtLbl ? [eTgtLbl] : []),
+          srcInferred: eSrcInf,
+          tgtInferred: eTgtInf,
+          centerLabels: new Set(e.centerLabel ? [e.centerLabel] : []),
+          color: e.color,
+          categoryKey: e.categoryKey,
+        });
+      } else {
+        e.types.forEach((t) => existing.types.add(t));
+        existing.notes.push(...e.notes);
+        e.summarySentences.forEach((s) => existing.sentences.add(s));
+        existing.bidirectional = existing.bidirectional || e.bidirectional;
+        if (eSrcLbl) {
+          if (!eSrcInf || existing.srcLabels.size === 0) {
+            if (!eSrcInf && existing.srcInferred) existing.srcLabels.clear();
+            existing.srcLabels.add(eSrcLbl);
+            existing.srcInferred = existing.srcInferred && eSrcInf;
+          }
+        }
+        if (eTgtLbl) {
+          if (!eTgtInf || existing.tgtLabels.size === 0) {
+            if (!eTgtInf && existing.tgtInferred) existing.tgtLabels.clear();
+            existing.tgtLabels.add(eTgtLbl);
+            existing.tgtInferred = existing.tgtInferred && eTgtInf;
+          }
+        }
+        if (e.centerLabel) existing.centerLabels.add(e.centerLabel);
+      }
+    }
+
+    const mergedEdges: GraphEdge[] = Array.from(mergedEdgeMap.entries()).map(([id, acc]) => {
+      const types = Array.from(acc.types);
+      const srcArr = Array.from(acc.srcLabels);
+      const tgtArr = Array.from(acc.tgtLabels);
+      const centerArr = Array.from(acc.centerLabels);
+      return {
+        id,
+        sourceId: acc.sourceId,
+        targetId: acc.targetId,
+        label: types.slice(0, 2).join(' / ') + (types.length > 2 ? '…' : ''),
+        sourceEndLabel: srcArr.length > 0 ? srcArr.slice(0, 2).join('/') : undefined,
+        targetEndLabel: tgtArr.length > 0 ? tgtArr.slice(0, 2).join('/') : undefined,
+        sourceEndInferred: acc.srcInferred && srcArr.length > 0,
+        targetEndInferred: acc.tgtInferred && tgtArr.length > 0,
+        centerLabel: centerArr.length > 0 ? centerArr.slice(0, 2).join(' / ') : undefined,
+        isEquivalence: false,
+        types,
+        notes: acc.notes,
+        summarySentences: Array.from(acc.sentences),
+        bidirectional: acc.bidirectional,
+        color: acc.color,
+        categoryKey: acc.categoryKey,
+        curveIndex: 0,
+        curveTotal: 1,
+      };
+    });
+
+    for (const e of mergedEdges) {
+      const a = nodeMap.get(e.sourceId);
+      const b = nodeMap.get(e.targetId);
+      if (a) a.degree += 1;
+      if (b) b.degree += 1;
+    }
+
+    return { nodes: mergedNodes, edges: mergedEdges };
+  }, [rawGraph, relationFilter, showIsolated, mergeEquivalent]);
+
+  const equivalenceEdgeCount = useMemo(
+    () => rawGraph.edges.filter((e) => e.isEquivalence).length,
+    [rawGraph.edges]
+  );
+
+  const isolatedNodes = useMemo(
+    () => rawGraph.nodes.filter((n) => n.degree === 0),
+    [rawGraph.nodes]
+  );
 
   // Compute / restore node positions whenever book or layout changes
   const computeLayout = useCallback(
     (mode: LayoutMode, nodes: GraphNode[], edges: GraphEdge[], hubId?: string | null) => {
       if (mode === 'circle') return computeCircleLayout(nodes);
       if (mode === 'radial') return computeRadialLayout(nodes, edges, hubId);
+      if (mode === 'genealogy') return computeGenealogyLayout(nodes, edges);
       return computeForceLayout(nodes, edges);
     },
     []
@@ -2393,6 +3015,10 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       setRelationFilter(state.relationFilter);
       setShowIsolated(state.showIsolated);
       setShowGhostNodes(state.showGhostNodes);
+      if (state.edgeStyle) setEdgeStyle(state.edgeStyle);
+      if (typeof state.mergeEquivalent === 'boolean') setMergeEquivalent(state.mergeEquivalent);
+      if (typeof state.showClusters === 'boolean') setShowClusters(state.showClusters);
+      if (typeof state.quietLabels === 'boolean') setQuietLabels(state.quietLabels);
       setEdgeOverrides(sanitizeEdgeOverrides(state.edgeOverrides));
 
       const savedPos = state.positions || {};
@@ -2543,6 +3169,10 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       relationFilter,
       showIsolated,
       showGhostNodes,
+      edgeStyle,
+      mergeEquivalent,
+      showClusters,
+      quietLabels,
       zoom: Number(zoom.toFixed(2)),
       pan: { x: Math.round(pan.x), y: Math.round(pan.y) },
       positions: roundPositions(positions),
@@ -2551,11 +3181,15 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     };
   }, [
     edgeOverrides,
+    edgeStyle,
     layoutMode,
+    mergeEquivalent,
     pan.x,
     pan.y,
     positions,
+    quietLabels,
     relationFilter,
+    showClusters,
     showGhostNodes,
     showIsolated,
     zoom,
@@ -2667,6 +3301,10 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
           relationFilter: snap.relationFilter,
           showIsolated: snap.showIsolated,
           showGhostNodes: snap.showGhostNodes,
+          ...(snap.edgeStyle ? { edgeStyle: snap.edgeStyle } : {}),
+          ...(typeof snap.mergeEquivalent === 'boolean' ? { mergeEquivalent: snap.mergeEquivalent } : {}),
+          ...(typeof snap.showClusters === 'boolean' ? { showClusters: snap.showClusters } : {}),
+          ...(typeof snap.quietLabels === 'boolean' ? { quietLabels: snap.quietLabels } : {}),
           zoom: snap.zoom,
           pan: snap.pan,
           positions: snap.positions,
@@ -2820,10 +3458,14 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     return set;
   }, [focusNodeId, visibleGraph.edges]);
 
-  const selectedNode = useMemo(
-    () => (selectedNodeId ? visibleGraph.nodes.find((n) => n.id === selectedNodeId) || null : null),
-    [selectedNodeId, visibleGraph.nodes]
-  );
+  const selectedNode = useMemo(() => {
+    if (!selectedNodeId) return null;
+    return (
+      visibleGraph.nodes.find((n) => n.id === selectedNodeId) ||
+      rawGraph.nodes.find((n) => n.id === selectedNodeId) ||
+      null
+    );
+  }, [selectedNodeId, visibleGraph.nodes, rawGraph.nodes]);
 
   const selectedEdge = useMemo(
     () => (selectedEdgeId ? visibleGraph.edges.find((e) => e.id === selectedEdgeId) || null : null),
@@ -3156,9 +3798,28 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     setZoom(Number(nextZoom.toFixed(2)));
   };
 
+  const clusterHulls = useMemo(
+    () =>
+      showClusters
+        ? computeClusterHulls(visibleGraph.nodes, visibleGraph.edges, positions, NODE_W, NODE_H)
+        : [],
+    [showClusters, visibleGraph.nodes, visibleGraph.edges, positions]
+  );
+
   const edgeRoutes = useMemo(
-    () => computeOrthogonalEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H, edgeOverrides),
-    [visibleGraph.edges, positions, edgeOverrides]
+    () =>
+      edgeStyle === 'curve'
+        ? computeCurveEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H, edgeOverrides)
+        : computeOrthogonalEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H, edgeOverrides),
+    [edgeStyle, visibleGraph.edges, positions, edgeOverrides]
+  );
+
+  const orthoCrossings = useMemo(
+    () =>
+      edgeStyle === 'ortho'
+        ? computeOrthoCrossings(visibleGraph.edges, edgeRoutes)
+        : new Map<string, CrossingGap[]>(),
+    [edgeStyle, visibleGraph.edges, edgeRoutes]
   );
 
   const handleExportSvg = () => {
@@ -3194,11 +3855,22 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       .map((e) => {
         const route = edgeRoutes.get(e.id);
         if (!route) return '';
+        const gaps = orthoCrossings.get(e.id) || [];
+        const gapSvg =
+          edgeStyle === 'ortho'
+            ? gaps
+                .map((g) =>
+                  g.overIsHorz
+                    ? `<line x1="${g.x - 7}" y1="${g.y}" x2="${g.x + 7}" y2="${g.y}" stroke="#FAFBFD" stroke-width="5.5" stroke-linecap="butt" />`
+                    : `<line x1="${g.x}" y1="${g.y - 7}" x2="${g.x}" y2="${g.y + 7}" stroke="#FAFBFD" stroke-width="5.5" stroke-linecap="butt" />`
+                )
+                .join('\n')
+            : '';
         const dash = e.bidirectional || e.isEquivalence ? '' : ' stroke-dasharray="4 3"';
         const lineSvg = e.isEquivalence
-          ? `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round" />
+          ? `${gapSvg}<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round" />
              <path d="${route.d}" fill="none" stroke="#FAFBFD" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />`
-          : `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="1.25" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"${dash} />`;
+          : `${gapSvg}<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="1.25" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"${dash} />`;
         const dotsSvg = e.isEquivalence
           ? `<circle cx="${route.ax}" cy="${route.ay}" r="2.6" fill="#ffffff" stroke="${e.color}" stroke-width="1.4" />
              <circle cx="${route.bx}" cy="${route.by}" r="2.6" fill="#ffffff" stroke="${e.color}" stroke-width="1.4" />`
@@ -3250,9 +3922,20 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       })
       .join('\n');
 
+    const clusterSvg = showClusters
+      ? clusterHulls
+          .map(
+            (h) =>
+              `<g><rect x="${h.x}" y="${h.y}" width="${h.width}" height="${h.height}" rx="22" fill="${h.fill}" stroke="${h.stroke}" stroke-width="1.2" stroke-dasharray="5 4" />
+               <text x="${h.x + 14}" y="${h.y + 18}" font-size="11" font-weight="600" fill="${h.textColor}" fill-opacity="0.78" font-family="sans-serif">${esc(h.label)}</text></g>`
+          )
+          .join('\n')
+      : '';
+
     const svgDoc = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="${minX} ${minY} ${w} ${h}" width="${w}" height="${h}">
   <rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="#FAFBFD" />
+  <g>${clusterSvg}</g>
   <g>${edgeSvg}</g>
   <g>${nodeSvg}</g>
 </svg>`;
@@ -3359,6 +4042,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                 { id: 'force', label: '力导' },
                 { id: 'circle', label: '环形' },
                 { id: 'radial', label: '中心' },
+                { id: 'genealogy', label: '世系' },
               ] as { id: LayoutMode; label: string }[]
             ).map((opt) => (
               <button
@@ -3496,6 +4180,149 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
+
+          {/* Compact Display / View Settings Popover */}
+          <div ref={viewMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setViewMenuOpen((v) => !v)}
+              title="视图与显示选项"
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 transition-colors ${
+                viewMenuOpen || mergeEquivalent || quietLabels || edgeStyle === 'curve'
+                  ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">视图</span>
+            </button>
+
+            {viewMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-64 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl z-40 p-3 space-y-3">
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    连线样式
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEdgeStyle('ortho');
+                        dirtyInSessionRef.current = true;
+                        setHasUnsavedChanges(true);
+                      }}
+                      className={`py-1 rounded-md text-xs font-medium transition-colors ${
+                        edgeStyle === 'ortho'
+                          ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      直角引导线
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEdgeStyle('curve');
+                        dirtyInSessionRef.current = true;
+                        setHasUnsavedChanges(true);
+                      }}
+                      className={`py-1 rounded-md text-xs font-medium transition-colors ${
+                        edgeStyle === 'curve'
+                          ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      平滑曲线
+                    </button>
+                  </div>
+                </div>
+
+                <div className="h-px bg-slate-100 dark:bg-slate-800" />
+
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMergeEquivalent((v) => !v);
+                      dirtyInSessionRef.current = true;
+                      setHasUnsavedChanges(true);
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        合并同一人物
+                      </div>
+                      <div className="text-[10.5px] text-slate-400">
+                        {equivalenceEdgeCount > 0
+                          ? `已识别 ${equivalenceEdgeCount} 组等价关联，折叠为叠卡`
+                          : '将「同一人物」卡片折叠为叠卡'}
+                      </div>
+                    </div>
+                    <span
+                      className={`w-8 h-4.5 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                        mergeEquivalent ? 'bg-indigo-600 justify-end' : 'bg-slate-200 dark:bg-slate-700 justify-start'
+                      }`}
+                    >
+                      <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowClusters((v) => !v);
+                      dirtyInSessionRef.current = true;
+                      setHasUnsavedChanges(true);
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        分组底框
+                      </div>
+                      <div className="text-[10.5px] text-slate-400">
+                        为 3 人以上的关联圈层绘制极淡底框
+                      </div>
+                    </div>
+                    <span
+                      className={`w-8 h-4.5 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                        showClusters ? 'bg-indigo-600 justify-end' : 'bg-slate-200 dark:bg-slate-700 justify-start'
+                      }`}
+                    >
+                      <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuietLabels((v) => !v);
+                      dirtyInSessionRef.current = true;
+                      setHasUnsavedChanges(true);
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        精简标签
+                      </div>
+                      <div className="text-[10.5px] text-slate-400">
+                        平时淡化双端称谓，悬停或选中时显示
+                      </div>
+                    </div>
+                    <span
+                      className={`w-8 h-4.5 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                        quietLabels ? 'bg-indigo-600 justify-end' : 'bg-slate-200 dark:bg-slate-700 justify-start'
+                      }`}
+                    >
+                      <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -3864,7 +4691,36 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                   viewportRef.current ? viewportRef.current.clientHeight / 2 : 340
                 }) scale(${zoom})`}
               >
-                {/* Relationship Edges (annotation-style rounded orthogonal lines with dual-end role micro-labels) */}
+                {/* Soft Cluster / Family Group Hulls */}
+                {showClusters &&
+                  clusterHulls.map((hull) => (
+                    <g key={hull.id} className="pointer-events-none">
+                      <rect
+                        x={hull.x}
+                        y={hull.y}
+                        width={hull.width}
+                        height={hull.height}
+                        rx={22}
+                        fill={hull.fill}
+                        stroke={hull.stroke}
+                        strokeWidth={1.2}
+                        strokeDasharray="5 4"
+                      />
+                      <text
+                        x={hull.x + 14}
+                        y={hull.y + 18}
+                        fontSize={11}
+                        fontWeight={600}
+                        fill={hull.textColor}
+                        fillOpacity={0.78}
+                        className="select-none"
+                      >
+                        {hull.label}
+                      </text>
+                    </g>
+                  ))}
+
+                {/* Relationship Edges (annotation-style rounded orthogonal or smooth Bezier lines with dual-end role micro-labels) */}
                 {visibleGraph.edges.map((edge) => {
                   const route = edgeRoutes.get(edge.id);
                   if (!route) return null;
@@ -3936,6 +4792,22 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                         strokeLinejoin="round"
                       />
 
+                      {/* Clean crossing gap casing so perpendicular lines never visually tangle */}
+                      {edgeStyle === 'ortho' &&
+                        !isDimmed &&
+                        (orthoCrossings.get(edge.id) || []).map((gap, gi) => (
+                          <line
+                            key={`gap-${gi}`}
+                            x1={gap.overIsHorz ? gap.x - 7 : gap.x}
+                            y1={gap.overIsHorz ? gap.y : gap.y - 7}
+                            x2={gap.overIsHorz ? gap.x + 7 : gap.x}
+                            y2={gap.overIsHorz ? gap.y : gap.y + 7}
+                            className="stroke-[#F8FAFC] dark:stroke-slate-950 pointer-events-none"
+                            strokeWidth={6}
+                            strokeLinecap="butt"
+                          />
+                        ))}
+
                       {edge.isEquivalence ? (
                         <>
                           {/* Double-line equivalence connector for 同一人物 */}
@@ -3944,7 +4816,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                             fill="none"
                             stroke={edge.color}
                             strokeWidth={isActive ? 4.4 : 3.8}
-                            strokeOpacity={isActive ? 0.9 : 0.6}
+                            strokeOpacity={isActive ? 0.9 : quietLabels ? 0.38 : 0.6}
                             strokeLinecap="round"
                             strokeLinejoin="round"
                           />
@@ -3958,13 +4830,13 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                           />
                         </>
                       ) : (
-                        /* Editorial hairline rounded orthogonal leader path */
+                        /* Editorial hairline rounded orthogonal or smooth curve leader path */
                         <path
                           d={route.d}
                           fill="none"
                           stroke={edge.color}
                           strokeWidth={isActive ? 1.9 : 1.25}
-                          strokeOpacity={isActive ? 0.96 : 0.72}
+                          strokeOpacity={isActive ? 0.96 : quietLabels ? 0.44 : 0.72}
                           strokeDasharray={edge.bidirectional ? undefined : '4 3'}
                           strokeLinecap="round"
                           strokeLinejoin="round"
@@ -4041,11 +4913,14 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                       )}
 
                       {/* Dual-end micro-label hugging source node (sourceId's role) */}
-                      {srcEndText && route.sourceLabelPos && (() => {
+                      {srcEndText && route.sourceLabelPos && (!quietLabels || isActive) && (() => {
                         const pw = Math.max(26, Math.min(78, srcEndText.length * 10 + 12));
                         const inferred = Boolean(edge.sourceEndInferred);
                         return (
-                          <g transform={`translate(${route.sourceLabelPos.x}, ${route.sourceLabelPos.y})`}>
+                          <g
+                            transform={`translate(${route.sourceLabelPos.x}, ${route.sourceLabelPos.y})`}
+                            className="transition-opacity duration-150"
+                          >
                             <rect
                               x={-pw / 2}
                               y={-8.5}
@@ -4076,11 +4951,14 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                       })()}
 
                       {/* Dual-end micro-label hugging target node (targetId's role) */}
-                      {tgtEndText && route.targetLabelPos && (() => {
+                      {tgtEndText && route.targetLabelPos && (!quietLabels || isActive) && (() => {
                         const pw = Math.max(26, Math.min(78, tgtEndText.length * 10 + 12));
                         const inferred = Boolean(edge.targetEndInferred);
                         return (
-                          <g transform={`translate(${route.targetLabelPos.x}, ${route.targetLabelPos.y})`}>
+                          <g
+                            transform={`translate(${route.targetLabelPos.x}, ${route.targetLabelPos.y})`}
+                            className="transition-opacity duration-150"
+                          >
                             <rect
                               x={-pw / 2}
                               y={-8.5}
@@ -4259,6 +5137,32 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                         />
                       )}
 
+                      {/* Stacked back-plates when equivalence cards are merged */}
+                      {node.mergedMembers && node.mergedMembers.length > 0 && (
+                        <>
+                          {node.mergedMembers.length > 1 && (
+                            <rect
+                              x={6}
+                              y={-6}
+                              width={NODE_W}
+                              height={NODE_H}
+                              rx={12}
+                              className="fill-slate-100 dark:fill-slate-800 stroke-slate-300 dark:stroke-slate-600"
+                              strokeWidth={1.1}
+                            />
+                          )}
+                          <rect
+                            x={3}
+                            y={-3}
+                            width={NODE_W}
+                            height={NODE_H}
+                            rx={12}
+                            className="fill-indigo-50/90 dark:fill-slate-800/90 stroke-indigo-200 dark:stroke-slate-600"
+                            strokeWidth={1.1}
+                          />
+                        </>
+                      )}
+
                       {/* Card surface */}
                       <rect
                         width={NODE_W}
@@ -4349,6 +5253,28 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                           </text>
                         </g>
                       )}
+                      {/* Stacked merged count badge */}
+                      {node.mergedMembers && node.mergedMembers.length > 0 && (
+                        <g transform={`translate(${NODE_W - 14}, ${NODE_H - 11})`}>
+                          <rect
+                            x={-13}
+                            y={-7.5}
+                            width={26}
+                            height={15}
+                            rx={7.5}
+                            className="fill-slate-700 dark:fill-slate-200"
+                          />
+                          <text
+                            y={3}
+                            textAnchor="middle"
+                            fontSize={8.5}
+                            fontWeight={600}
+                            className="fill-white dark:fill-slate-900 font-mono-num"
+                          >
+                            +{node.mergedMembers.length}卡
+                          </text>
+                        </g>
+                      )}
                     </g>
                   );
                 })}
@@ -4382,8 +5308,66 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
             )
           )}
 
+          {/* Collapsible Isolated Characters Tray (shown when hidden from canvas) */}
+          {!showIsolated && relationFilter === 'all' && isolatedNodes.length > 0 && (
+            <div className="absolute left-3 right-3 bottom-3 z-20 max-w-3xl rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border border-slate-200/90 dark:border-slate-700/80 shadow-md overflow-hidden">
+              <div className="px-3 py-1.5 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsolatedTrayOpen((v) => !v)}
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300"
+                >
+                  {isolatedTrayOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>未建立关系人物</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-700 text-[10px] font-mono-num text-slate-600 dark:text-slate-300">
+                    {isolatedNodes.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowIsolated(true)}
+                  className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                >
+                  全部放入画布
+                </button>
+              </div>
+              {isolatedTrayOpen && (
+                <div className="px-3 py-2 flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {isolatedNodes.map((node) => {
+                    const isPicked = selectedNodeId === node.id;
+                    return (
+                      <button
+                        key={node.id}
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setSelectedNodeId(node.id);
+                          setSelectedEdgeId(null);
+                        }}
+                        className={`px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors inline-flex items-center gap-1 ${
+                          isPicked
+                            ? 'border-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <span className="w-4 h-4 rounded-full bg-slate-100 dark:bg-slate-700 text-[9.5px] font-semibold text-slate-600 dark:text-slate-300 inline-flex items-center justify-center shrink-0">
+                          {node.name.slice(0, 1)}
+                        </span>
+                        <span className="truncate max-w-[96px]">{node.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Subtle Bottom Legend */}
-          {visibleGraph.nodes.length > 0 && (
+          {visibleGraph.nodes.length > 0 && !(!showIsolated && relationFilter === 'all' && isolatedNodes.length > 0) && (
             <div className="pointer-events-none absolute left-3 bottom-3 hidden sm:flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 rounded-xl bg-white/85 dark:bg-slate-900/85 backdrop-blur-xs border border-slate-200/70 dark:border-slate-800 text-[10.5px] text-slate-500 dark:text-slate-400">
               {(Object.entries(RELATION_TONE_META) as [RelationTone, { label: string; color: string }][]).map(
                 ([key, meta]) => (
@@ -4464,6 +5448,46 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                  {/* Merged Equivalent Cards */}
+                  {selectedNode.mergedMembers && selectedNode.mergedMembers.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
+                        <Layers className="w-3 h-3" />
+                        <span>已合并的同一人物（{selectedNode.mergedMembers.length}）</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {selectedNode.mergedMembers.map((m) => (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                                {m.name}
+                              </div>
+                              <div className="text-[10.5px] text-slate-400 truncate">
+                                {m.source === 'ghost'
+                                  ? '未建卡提及'
+                                  : m.source === 'builtin'
+                                    ? '内置人物卡'
+                                    : m.role || '人物卡'}
+                              </div>
+                            </div>
+                            {onSaveEntityMark && (
+                              <button
+                                type="button"
+                                onClick={() => openEditComposer(m)}
+                                className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60"
+                              >
+                                {m.source === 'ghost' ? '建卡' : '编辑'}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Linked Aliases */}
                   {selectedNode.aliasNames.length > 0 && (
                     <div className="space-y-1.5">
