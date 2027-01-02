@@ -21,11 +21,15 @@ import {
   ENTITY_CALENDARS,
   formatCalendarLabel,
   formatLifeDate,
+  formatRelationSentence,
   getEntityAliasNames,
   getPersonStatusNote,
   hasAnyLifeDate,
+  inferInverseRelationType,
   isAliasRelation,
+  isCombinedPairRelationType,
   isEntityAppliedToBook,
+  isEquivalenceRelationType,
   MAX_ENTITY_EXPERIENCES,
   MAX_ENTITY_PLACE_AFFILIATIONS,
   MAX_ENTITY_PLACE_CHANGES,
@@ -478,6 +482,7 @@ ExperienceRow.displayName = 'ExperienceRow';
 
 interface RelationRowProps {
   index: number;
+  ownerName: string;
   row: EntityRelationItem;
   personOptions: string[];
   relationTypeOptions: string[];
@@ -487,6 +492,7 @@ interface RelationRowProps {
 
 const RelationRow: React.FC<RelationRowProps> = React.memo(({
   index,
+  ownerName,
   row,
   personOptions,
   relationTypeOptions,
@@ -502,40 +508,77 @@ const RelationRow: React.FC<RelationRowProps> = React.memo(({
     [index, onPatch]
   );
 
+  const hasPreview = Boolean(row.target.trim() && row.type.trim());
+  const isEquiv = isEquivalenceRelationType(row.type);
+  const isCombined = isCombinedPairRelationType(row.type);
+  const inverseRole = hasPreview ? inferInverseRelationType(row.type) : undefined;
+
   return (
-    <div className="grid grid-cols-12 gap-1.5 items-center">
-      <SearchableComboInput
-        value={row.target}
-        options={personOptions}
-        placeholder="输入或选择人物"
-        maxLength={60}
-        className="col-span-6 sm:col-span-4"
-        onChange={handleTargetChange}
-      />
-      <SearchableComboInput
-        value={row.type}
-        options={relationTypeOptions}
-        placeholder="输入或选择关系"
-        maxLength={40}
-        className="col-span-5 sm:col-span-3"
-        onChange={handleTypeChange}
-      />
-      <button
-        type="button"
-        title="删除该条关系"
-        onClick={() => onRemove(index)}
-        className="col-span-1 sm:order-last h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-      >
-        <Trash2 className="w-3.5 h-3.5" />
-      </button>
-      <input
-        type="text"
-        maxLength={160}
-        value={row.note || ''}
-        onChange={(e) => onPatch(index, { note: e.target.value })}
-        placeholder="关系备注或阶段变化…"
-        className="col-span-12 sm:col-span-4 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-      />
+    <div className="space-y-0.5">
+      <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+        <span
+          className="shrink-0 text-[11px] font-medium text-slate-500 dark:text-slate-400 select-none whitespace-nowrap"
+          title={`「${ownerName}」是 ${row.target.trim() || 'TA'} 的…`}
+        >
+          本卡是
+        </span>
+        <SearchableComboInput
+          value={row.target}
+          options={personOptions}
+          placeholder="输入或选择人物"
+          maxLength={60}
+          className="flex-1 min-w-[92px] sm:min-w-0 sm:flex-[1.05]"
+          onChange={handleTargetChange}
+        />
+        <span
+          className="shrink-0 text-[11px] font-medium text-slate-500 dark:text-slate-400 select-none whitespace-nowrap"
+          aria-hidden="true"
+        >
+          的
+        </span>
+        <SearchableComboInput
+          value={row.type}
+          options={relationTypeOptions}
+          placeholder="如：子 / 兄 / 情人"
+          maxLength={40}
+          className="flex-1 min-w-[84px] sm:min-w-0 sm:flex-[0.85]"
+          onChange={handleTypeChange}
+        />
+        <button
+          type="button"
+          title="删除该条关系"
+          onClick={() => onRemove(index)}
+          className="shrink-0 sm:order-last h-8 w-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+        <input
+          type="text"
+          maxLength={160}
+          value={row.note || ''}
+          onChange={(e) => onPatch(index, { note: e.target.value })}
+          placeholder="关系备注或阶段变化…"
+          className="w-full sm:w-0 sm:flex-[1.2] h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+        />
+      </div>
+      {hasPreview && (
+        <div className="px-1 flex flex-wrap items-center gap-x-2 text-[10.5px] leading-tight text-slate-400 dark:text-slate-500">
+          <span>
+            语义：{formatRelationSentence(ownerName, row.target, row.type)}
+            {inverseRole ? `（${row.target.trim()} 对应为「${inverseRole}」）` : ''}
+          </span>
+          {isCombined && (
+            <span className="text-amber-600/90 dark:text-amber-400/90">
+              （提示：写单方称谓如「父 / 子」可让关系图自动双端对应）
+            </span>
+          )}
+          {isEquiv && (
+            <span className="text-indigo-500 dark:text-indigo-400">
+              （提示：也可放到上方「关联名称」以支持正文多向识别）
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 });
@@ -1847,17 +1890,20 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                     <p className="text-[11px] text-slate-400">点击右上角“添加关系”关联其他人物。</p>
                   ) : (
                     <div className="space-y-1.5">
-                      <div className="hidden sm:grid grid-cols-12 gap-1.5 px-1 text-[10.5px] font-medium text-slate-400">
-                        <span className="col-span-4">相关人物</span>
-                        <span className="col-span-3">关系类型</span>
-                        <span className="col-span-4">说明（选填）</span>
-                        <span className="col-span-1" />
+                      <div className="hidden sm:flex items-center gap-1.5 px-1 text-[10.5px] font-medium text-slate-400">
+                        <span className="shrink-0 w-[33px]" />
+                        <span className="flex-[1.05] min-w-0">相关人物</span>
+                        <span className="shrink-0 w-[11px]" />
+                        <span className="flex-[0.85] min-w-0">称谓 / 关系</span>
+                        <span className="flex-[1.2] min-w-0">说明（选填）</span>
+                        <span className="shrink-0 w-7" />
                       </div>
-                      <div className="max-h-[300px] overflow-y-auto space-y-1.5 pr-1">
+                      <div className="max-h-[300px] overflow-y-auto space-y-2 pr-1">
                         {nonAliasRelationEntries.map(({ row, idx }) => (
                           <RelationRow
                             key={idx}
                             index={idx}
+                            ownerName={draft.name.trim() || '当前人物'}
                             row={row}
                             personOptions={availablePersons}
                             relationTypeOptions={availableRelationTypes}

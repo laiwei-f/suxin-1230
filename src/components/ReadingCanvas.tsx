@@ -44,7 +44,10 @@ import {
   getPersonStatusNote,
   guessBookDomainMode,
   isAliasRelation,
+  isCombinedPairRelationType,
   isEntityAppliedToBook,
+  isEquivalenceRelationType,
+  isSymmetricRelationType,
   normalizeDomainMode,
 } from '../lib/entityUtils';
 import {
@@ -3945,31 +3948,54 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                       <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
                         {relations.map((rel, idx) => {
                           const linked = findLinkedEntity(rel.target, 'person');
+                          const isDirectional =
+                            Boolean(rel.type) &&
+                            !isEquivalenceRelationType(rel.type) &&
+                            !isCombinedPairRelationType(rel.type) &&
+                            !isSymmetricRelationType(rel.type);
+                          const targetNode = linked ? (
+                            <button
+                              type="button"
+                              onClick={() => setViewedEntity(linked)}
+                              className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                            >
+                              {rel.target}
+                            </button>
+                          ) : (
+                            <span className="font-semibold text-slate-800 dark:text-slate-100">
+                              {rel.target || '—'}
+                            </span>
+                          );
                           return (
                             <div
                               key={idx}
-                              className="rounded-lg bg-slate-50/80 dark:bg-slate-800/50 px-2.5 py-1.5 text-[11.5px] flex flex-wrap items-baseline gap-x-2 gap-y-0.5"
+                              className="rounded-lg bg-slate-50/80 dark:bg-slate-800/50 px-2.5 py-1.5 text-[11.5px] flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5"
                             >
-                              {rel.type && (
-                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[10.5px] font-medium shrink-0">
-                                  {rel.type}
-                                </span>
-                              )}
-                              {linked ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setViewedEntity(linked)}
-                                  className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
-                                >
-                                  {rel.target}
-                                </button>
+                              {isDirectional ? (
+                                <>
+                                  <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                    是
+                                  </span>
+                                  {targetNode}
+                                  <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                    的
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[10.5px] font-medium shrink-0">
+                                    {rel.type}
+                                  </span>
+                                </>
                               ) : (
-                                <span className="font-semibold text-slate-800 dark:text-slate-100">
-                                  {rel.target || '—'}
-                                </span>
+                                <>
+                                  {rel.type && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[10.5px] font-medium shrink-0">
+                                      {rel.type}
+                                    </span>
+                                  )}
+                                  {targetNode}
+                                </>
                               )}
                               {rel.note && (
-                                <span className="text-slate-500 dark:text-slate-400 leading-snug">
+                                <span className="text-slate-500 dark:text-slate-400 leading-snug ml-0.5">
                                   {rel.note}
                                 </span>
                               )}

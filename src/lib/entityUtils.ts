@@ -563,3 +563,285 @@ export function entityMatchesName(
   if (!norm) return false;
   return getEntityAllNames(mark).some((n) => n.trim().toLowerCase() === norm);
 }
+
+export const ENTITY_EQUIVALENCE_RELATION_TYPES = new Set([
+  '同一人物',
+  '同一人',
+  '分身',
+  '前世',
+  '转世',
+  '本尊',
+  '化身',
+]);
+
+export const SYMMETRIC_RELATION_TYPES = new Set([
+  '情人',
+  '恋人',
+  '爱人',
+  '伴侣',
+  '配偶',
+  '夫妻',
+  '好友',
+  '挚友',
+  '朋友',
+  '友人',
+  '密友',
+  '知己',
+  '盟友',
+  '同盟',
+  '同伴',
+  '伙伴',
+  '搭档',
+  '同僚',
+  '同事',
+  '同学',
+  '同门',
+  '同乡',
+  '队友',
+  '对手',
+  '宿敌',
+  '政敌',
+  '仇敌',
+  '敌人',
+  '情敌',
+  '竞争',
+  '竞争对手',
+  '亲戚',
+  '亲族',
+  '家族成员',
+  '未婚夫妻',
+]);
+
+export const COMBINED_PAIR_RELATION_TYPES = new Set([
+  '父子',
+  '父女',
+  '母子',
+  '母女',
+  '兄弟',
+  '姐妹',
+  '兄妹',
+  '姐弟',
+  '师徒',
+  '君臣',
+  '主仆',
+  '祖孙',
+  '叔侄',
+  '表亲',
+  '翁婿',
+  '婆媳',
+]);
+
+export function isEquivalenceRelationType(type?: string | null): boolean {
+  const t = (type || '').trim();
+  return ENTITY_EQUIVALENCE_RELATION_TYPES.has(t);
+}
+
+export function isSymmetricRelationType(type?: string | null): boolean {
+  const t = (type || '').trim();
+  return SYMMETRIC_RELATION_TYPES.has(t);
+}
+
+export function isCombinedPairRelationType(type?: string | null): boolean {
+  const t = (type || '').trim();
+  return COMBINED_PAIR_RELATION_TYPES.has(t);
+}
+
+/**
+ * Formats a clear Chinese natural-language reading of a relation record from a character card.
+ * Convention: on `ownerName`'s card, `{ target, type }` means "`ownerName` 是 `target` 的 `type`".
+ */
+export function formatRelationSentence(
+  ownerName: string,
+  targetName: string,
+  relType: string
+): string {
+  const owner = ownerName.trim() || '当前人物';
+  const target = targetName.trim() || '对方';
+  const type = relType.trim();
+  if (!type) return `${owner} 与 ${target} 有关联`;
+  if (isEquivalenceRelationType(type)) return `${owner} 与 ${target} 为同一人物`;
+  if (isCombinedPairRelationType(type)) return `${owner} 与 ${target} 为「${type}」关系`;
+  if (isSymmetricRelationType(type)) return `${owner} 与 ${target} 互为「${type}」`;
+  return `${owner} 是 ${target} 的「${type}」`;
+}
+
+const INVERSE_RELATION_MAP: Record<string, string> = {
+  // 父母 ↔ 子女
+  父: '子女',
+  父亲: '子女',
+  生父: '亲生子女',
+  养父: '养子女',
+  义父: '义子女',
+  继父: '继子女',
+  岳父: '女婿',
+  公公: '儿媳',
+  母: '子女',
+  母亲: '子女',
+  生母: '亲生子女',
+  养母: '养子女',
+  义母: '义子女',
+  继母: '继子女',
+  岳母: '女婿',
+  婆婆: '儿媳',
+  父母: '子女',
+  双亲: '子女',
+  // 子女 ↔ 父母
+  子: '父母',
+  儿子: '父母',
+  长子: '父母',
+  次子: '父母',
+  嫡子: '父母',
+  庶子: '父母',
+  养子: '养父母',
+  义子: '义父母',
+  继子: '继父母',
+  女: '父母',
+  女儿: '父母',
+  长女: '父母',
+  次女: '父母',
+  嫡女: '父母',
+  庶女: '父母',
+  养女: '养父母',
+  义女: '义父母',
+  继女: '继父母',
+  子女: '父母',
+  女婿: '岳父母',
+  儿媳: '公婆',
+  // 祖孙
+  祖父: '孙辈',
+  祖母: '孙辈',
+  爷爷: '孙辈',
+  奶奶: '孙辈',
+  外祖父: '外孙辈',
+  外祖母: '外孙辈',
+  外公: '外孙辈',
+  外婆: '外孙辈',
+  孙: '祖父母',
+  孙子: '祖父母',
+  孙女: '祖父母',
+  外孙: '外祖父母',
+  外孙女: '外祖父母',
+  // 兄姐弟妹（中性推断）
+  兄: '弟/妹',
+  兄长: '弟/妹',
+  哥哥: '弟/妹',
+  长兄: '弟/妹',
+  姐: '弟/妹',
+  姐姐: '弟/妹',
+  姊: '弟/妹',
+  弟: '兄/姐',
+  弟弟: '兄/姐',
+  幼弟: '兄/姐',
+  妹: '兄/姐',
+  妹妹: '兄/姐',
+  幼妹: '兄/姐',
+  表兄: '表弟/妹',
+  表姐: '表弟/妹',
+  表弟: '表兄/姐',
+  表妹: '表兄/姐',
+  堂兄: '堂弟/妹',
+  堂姐: '堂弟/妹',
+  堂弟: '堂兄/姐',
+  堂妹: '堂兄/姐',
+  // 叔伯姑舅姨 ↔ 侄 / 外甥
+  伯: '侄/侄女',
+  伯父: '侄/侄女',
+  叔: '侄/侄女',
+  叔父: '侄/侄女',
+  姑: '侄/侄女',
+  姑母: '侄/侄女',
+  舅: '外甥',
+  舅父: '外甥',
+  姨: '外甥',
+  姨母: '外甥',
+  侄: '叔伯/姑',
+  侄子: '叔伯/姑',
+  侄女: '叔伯/姑',
+  外甥: '舅/姨',
+  外甥女: '舅/姨',
+  // 夫妻
+  夫: '妻',
+  丈夫: '妻',
+  妻: '夫',
+  妻子: '夫',
+  正妻: '夫',
+  妾: '夫',
+  未婚夫: '未婚妻',
+  未婚妻: '未婚夫',
+  // 师徒
+  师: '徒/弟子',
+  师父: '徒/弟子',
+  师傅: '徒/弟子',
+  老师: '学生',
+  先生: '学生',
+  导师: '学生',
+  恩师: '弟子',
+  教官: '学员',
+  徒: '师',
+  徒弟: '师',
+  弟子: '师',
+  门生: '恩师',
+  学生: '老师',
+  // 君臣 / 职场 / 主仆
+  君: '臣',
+  君主: '臣',
+  国君: '臣',
+  王: '臣',
+  皇帝: '臣',
+  主公: '臣属',
+  臣: '君',
+  臣属: '主公',
+  上司: '下属',
+  上级: '下属',
+  长官: '部下',
+  领导: '下属',
+  首领: '成员',
+  掌门: '弟子',
+  雇主: '雇员',
+  主: '仆/侍',
+  主人: '仆/侍',
+  少主: '护卫/仆',
+  家主: '家臣',
+  下属: '上司',
+  部下: '长官',
+  随从: '主人',
+  护卫: '主公/主人',
+  家臣: '家主',
+  管家: '主人',
+  仆: '主人',
+  仆人: '主人',
+  男仆: '主人',
+  女仆: '主人',
+  侍从: '主人',
+  侍卫: '主公/主人',
+  丫鬟: '主人',
+  幕僚: '主公',
+  // 恩怨 / 其他有向关系
+  恩人: '受恩者',
+  救命恩人: '受恩者',
+  养育者: '被养育者',
+  监护人: '被监护者',
+  保护者: '被保护者',
+  继承人: '被继承者',
+  追杀者: '被追杀者',
+  刺客: '目标',
+  暗恋: '被暗恋',
+  单恋: '被单恋',
+  效忠: '被效忠者',
+  背叛: '被背叛者',
+};
+
+/**
+ * Infers the neutral opposite role label for a directional Chinese relation type
+ * so asymmetric bidirectional edges display both ends clearly even when recorded on one card.
+ */
+export function inferInverseRelationType(relType?: string | null): string | undefined {
+  const t = (relType || '').trim();
+  if (!t) return undefined;
+  if (isEquivalenceRelationType(t) || isSymmetricRelationType(t) || isCombinedPairRelationType(t)) {
+    return undefined;
+  }
+  return INVERSE_RELATION_MAP[t];
+}
+
+

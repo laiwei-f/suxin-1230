@@ -2,30 +2,55 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   BookOpen,
+  Check,
+  ChevronDown,
+  Copy,
   Download,
   Edit3,
   Eye,
   EyeOff,
   GitFork,
+  Layers,
   Link2,
   Maximize2,
   Minus,
   Network,
   Plus,
   RefreshCw,
+  Save,
   Search,
   Sparkles,
+  Trash2,
   User,
   UserPlus,
   X,
 } from 'lucide-react';
 import {
+  BookGraphLayoutStore,
+  buildNextSnapshotName,
+  createSnapshotId,
+  formatSnapshotTime,
+  getLayoutModeLabel,
+  GraphLayoutMode,
+  GraphLayoutSnapshot,
+  GraphLayoutState,
+  hydrateBookGraphLayoutStoreFromDesktop,
+  loadBookGraphLayoutStore,
+  roundPositions,
+  saveBookGraphLayoutStore,
+} from '../lib/characterGraphLayouts';
+import {
   entityMatchesName,
   formatCalendarLabel,
   formatLifeDate,
+  formatRelationSentence,
   getEntityAliasNames,
   guessBookDomainMode,
+  inferInverseRelationType,
   isAliasRelation,
+  isCombinedPairRelationType,
+  isEquivalenceRelationType,
+  isSymmetricRelationType,
 } from '../lib/entityUtils';
 import {
   BookData,
@@ -45,7 +70,7 @@ import {
 } from './EntityComposerModal';
 import { MarkdownContent } from './MarkdownContent';
 
-type LayoutMode = 'force' | 'circle' | 'radial';
+type LayoutMode = GraphLayoutMode;
 
 interface CharacterGraphBoardProps {
   books: BookData[];
@@ -112,8 +137,15 @@ interface GraphEdge {
   sourceId: string;
   targetId: string;
   label: string;
+  sourceEndLabel?: string;
+  targetEndLabel?: string;
+  sourceEndInferred?: boolean;
+  targetEndInferred?: boolean;
+  centerLabel?: string;
+  isEquivalence: boolean;
   types: string[];
   notes: { fromName: string; toName: string; type: string; note: string }[];
+  summarySentences: string[];
   bidirectional: boolean;
   color: string;
   categoryKey: RelationTone;
@@ -177,33 +209,6 @@ const NODE_W = 148;
 const NODE_H = 54;
 const MIN_ZOOM = 0.28;
 const MAX_ZOOM = 2.4;
-
-function loadSavedPositions(bookId: string): Record<string, { x: number; y: number }> {
-  try {
-    const raw = localStorage.getItem(`suxin_char_graph_pos_${bookId}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function savePositions(bookId: string, pos: Record<string, { x: number; y: number }>) {
-  try {
-    localStorage.setItem(`suxin_char_graph_pos_${bookId}`, JSON.stringify(pos));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-function clearSavedPositions(bookId: string) {
-  try {
-    localStorage.removeItem(`suxin_char_graph_pos_${bookId}`);
-  } catch {
-    // ignore
-  }
-}
 
 /** Iteratively separate any overlapping padded node rectangles so cards never stack. */
 function resolveNodeOverlaps(
@@ -490,6 +495,8 @@ interface EdgeRoute {
   by: number;
   lx: number;
   ly: number;
+  sourceLabelPos?: { x: number; y: number };
+  targetLabelPos?: { x: number; y: number };
   d: string;
 }
 
@@ -789,6 +796,92 @@ function pickLabelPosition(
       };
 }
 
+function pointAlongSegments(
+  segs: OrthoSeg[],
+  distFromEdge: number,
+  fromEnd: boolean
+): { x: number; y: number; isHorz: boolean; totalLen: number } {
+  const lengths = segs.map((s) => Math.hypot(s.x2 - s.x1, s.y2 - s.y1));
+  const totalLen = lengths.reduce((sum, l) => sum + l, 0);
+  if (segs.length === 0 || totalLen <= 0.1) {
+    const s = segs[0] || { x1: 0, y1: 0, x2: 0, y2: 0 };
+    return { x: Math.round(s.x1), y: Math.round(s.y1), isHorz: true, totalLen: 0 };
+  }
+  const target = Math.max(0, Math.min(totalLen, fromEnd ? totalLen - distFromEdge : distFromEdge));
+  let acc = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const len = lengths[i];
+    if (acc + len >= target || i === segs.length - 1) {
+      const t = len > 0.001 ? Math.max(0, Math.min(1, (target - acc) / len)) : 0;
+      return {
+        x: Math.round(s.x1 + (s.x2 - s.x1) * t),
+        y: Math.round(s.y1 + (s.y2 - s.y1) * t),
+        isHorz: Math.abs(s.y2 - s.y1) < Math.abs(s.x2 - s.x1),
+        totalLen,
+      };
+    }
+    acc += len;
+  }
+  const last = segs[segs.length - 1];
+  return {
+    x: Math.round(last.x2),
+    y: Math.round(last.y2),
+    isHorz: Math.abs(last.y2 - last.y1) < Math.abs(last.x2 - last.x1),
+    totalLen,
+  };
+}
+
+/** Place a compact role micro-label hugging either the source or target end of the edge. */
+function pickEndLabelPosition(
+  segs: OrthoSeg[],
+  labelText: string,
+  fromEnd: boolean,
+  hasOppositeEndLabel: boolean,
+  nodeBoxes: RectBox[],
+  placedLabels: RectBox[]
+): { x: number; y: number; box: RectBox } {
+  const pillW = Math.max(26, Math.min(82, labelText.length * 10 + 12));
+  const halfW = pillW / 2;
+  const halfH = 8.5;
+
+  const probe = pointAlongSegments(segs, 18, fromEnd);
+  const totalLen = probe.totalLen;
+  const maxDist = Math.max(12, totalLen * (hasOppositeEndLabel ? 0.42 : 0.7));
+  const prefDist = probe.isHorz ? halfW + 18 : 24;
+  const candidates = [
+    Math.min(maxDist, prefDist),
+    Math.min(maxDist, prefDist + 14),
+    Math.min(maxDist, Math.max(12, prefDist - 6)),
+    Math.min(maxDist, prefDist + 28),
+  ];
+
+  let best: { x: number; y: number; box: RectBox; cost: number } | null = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const pt = pointAlongSegments(segs, candidates[i], fromEnd);
+    const box: RectBox = {
+      x1: pt.x - halfW - 2,
+      y1: pt.y - halfH - 2,
+      x2: pt.x + halfW + 2,
+      y2: pt.y + halfH + 2,
+    };
+    let cost = i * 8;
+    for (const nb of nodeBoxes) {
+      if (rectsOverlap(box, nb)) cost += 350;
+    }
+    for (const lb of placedLabels) {
+      if (rectsOverlap(box, lb)) cost += 260;
+    }
+    if (!best || cost < best.cost) {
+      best = { x: pt.x, y: pt.y, box, cost };
+    }
+    if (cost === 0) return { x: pt.x, y: pt.y, box };
+  }
+  return best
+    ? { x: best.x, y: best.y, box: best.box }
+    : { x: probe.x, y: probe.y, box: { x1: 0, y1: 0, x2: 0, y2: 0 } };
+}
+
 /**
  * Smart crossing-minimizing orthogonal router:
  * - Processes shortest edges first so neighboring cards keep crisp direct rails.
@@ -962,23 +1055,66 @@ function computeOrthogonalEdgeRoutes(
       continue;
     }
     const { d, segs } = buildSegmentsForShape(anc.ax, anc.ay, anc.bx, anc.by, meta.shape);
-    const displayLabel = edge.label.length > 9 ? `${edge.label.slice(0, 8)}…` : edge.label;
-    const labelPos = pickLabelPosition(
-      segs,
-      displayLabel,
-      allNodeBoxes,
-      placedLabels,
-      nodeBoxMap.get(edge.sourceId) || null,
-      nodeBoxMap.get(edge.targetId) || null
-    );
-    placedLabels.push(labelPos.box);
+    let lx = Math.round((anc.ax + anc.bx) / 2);
+    let ly = Math.round((anc.ay + anc.by) / 2);
+    let sourceLabelPos: { x: number; y: number } | undefined;
+    let targetLabelPos: { x: number; y: number } | undefined;
+
+    if (edge.centerLabel) {
+      const displayCenter =
+        edge.centerLabel.length > 9 ? `${edge.centerLabel.slice(0, 8)}…` : edge.centerLabel;
+      const centerPos = pickLabelPosition(
+        segs,
+        displayCenter,
+        allNodeBoxes,
+        placedLabels,
+        nodeBoxMap.get(edge.sourceId) || null,
+        nodeBoxMap.get(edge.targetId) || null
+      );
+      lx = centerPos.lx;
+      ly = centerPos.ly;
+      placedLabels.push(centerPos.box);
+    }
+
+    if (edge.sourceEndLabel) {
+      const sText =
+        edge.sourceEndLabel.length > 6 ? `${edge.sourceEndLabel.slice(0, 5)}…` : edge.sourceEndLabel;
+      const posA = pickEndLabelPosition(
+        segs,
+        sText,
+        false,
+        Boolean(edge.targetEndLabel),
+        allNodeBoxes,
+        placedLabels
+      );
+      sourceLabelPos = { x: posA.x, y: posA.y };
+      placedLabels.push(posA.box);
+    }
+
+    if (edge.targetEndLabel) {
+      const tText =
+        edge.targetEndLabel.length > 6 ? `${edge.targetEndLabel.slice(0, 5)}…` : edge.targetEndLabel;
+      const posB = pickEndLabelPosition(
+        segs,
+        tText,
+        true,
+        Boolean(edge.sourceEndLabel),
+        allNodeBoxes,
+        placedLabels
+      );
+      targetLabelPos = { x: posB.x, y: posB.y };
+      placedLabels.push(posB.box);
+    }
+
     routes.set(edge.id, {
       ax: anc.ax,
       ay: anc.ay,
       bx: anc.bx,
       by: anc.by,
-      lx: labelPos.lx,
-      ly: labelPos.ly,
+      lx,
+      ly,
+      sourceLabelPos,
+      targetLabelPos,
       d,
     });
   }
@@ -1007,16 +1143,33 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [hasCustomPos, setHasCustomPos] = useState(false);
 
+  const [layoutStore, setLayoutStore] = useState<BookGraphLayoutStore>({ snapshots: [] });
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [snapshotMenuOpen, setSnapshotMenuOpen] = useState(false);
+  const [newSnapshotName, setNewSnapshotName] = useState('');
+  const [renamingSnapshotId, setRenamingSnapshotId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteSnapshotId, setConfirmDeleteSnapshotId] = useState<string | null>(null);
+  const [justSaved, setJustSaved] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
   const [zoom, setZoom] = useState(0.95);
   const [pan, setPan] = useState({ x: 0, y: 0 });
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [composerDraft, setComposerDraft] = useState<EntityComposerDraft | null>(null);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const snapshotMenuRef = useRef<HTMLDivElement>(null);
+  const skipNextAutoLayoutRef = useRef(false);
+  const initializedBookRef = useRef<string | null>(null);
+  const dirtyInSessionRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const savedFlashTimerRef = useRef<number | null>(null);
   const dragRef = useRef<{
     kind: 'pan' | 'node';
     nodeId?: string;
@@ -1026,6 +1179,55 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     origY: number;
     moved: boolean;
   } | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    setToastMessage(msg);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMessage(null);
+    }, 2200);
+  }, []);
+
+  const flashSaved = useCallback(() => {
+    if (savedFlashTimerRef.current !== null) window.clearTimeout(savedFlashTimerRef.current);
+    setJustSaved(true);
+    savedFlashTimerRef.current = window.setTimeout(() => {
+      savedFlashTimerRef.current = null;
+      setJustSaved(false);
+    }, 1600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (savedFlashTimerRef.current !== null) window.clearTimeout(savedFlashTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!snapshotMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (snapshotMenuRef.current && !snapshotMenuRef.current.contains(ev.target as Node)) {
+        setSnapshotMenuOpen(false);
+        setRenamingSnapshotId(null);
+        setConfirmDeleteSnapshotId(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setSnapshotMenuOpen(false);
+        setRenamingSnapshotId(null);
+        setConfirmDeleteSnapshotId(null);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [snapshotMenuOpen]);
 
   // Build full raw graph from book's person entity marks (plus built-in entities & ghost references)
   const rawGraph = useMemo(() => {
@@ -1126,6 +1328,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     };
 
     // 3. Collect edges from non-alias relations (optionally creating ghost nodes)
+    // Convention: on `fromId`'s card, `{ target: toId, type }` means "`fromId` 是 `toId` 的 `type`",
+    // so `type` strictly describes `fromId`'s role and hugs `fromId`'s end of the edge.
     const edgePairMap = new Map<
       string,
       {
@@ -1133,6 +1337,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
         bId: string;
         dirAB: boolean;
         dirBA: boolean;
+        rolesOnA: Set<string>;
+        rolesOnB: Set<string>;
         types: Set<string>;
         notes: { fromName: string; toName: string; type: string; note: string }[];
       }
@@ -1182,13 +1388,20 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
             bId,
             dirAB: false,
             dirBA: false,
+            rolesOnA: new Set(),
+            rolesOnB: new Set(),
             types: new Set(),
             notes: [],
           });
         }
         const entry = edgePairMap.get(pairKey)!;
-        if (sourceId === aId) entry.dirAB = true;
-        else entry.dirBA = true;
+        if (sourceId === aId) {
+          entry.dirAB = true;
+          entry.rolesOnA.add(relType);
+        } else {
+          entry.dirBA = true;
+          entry.rolesOnB.add(relType);
+        }
         entry.types.add(relType);
         const targetNode = nodesMap.get(targetId);
         entry.notes.push({
@@ -1204,15 +1417,93 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     for (const [pairKey, entry] of edgePairMap.entries()) {
       const types = Array.from(entry.types);
       const tone = classifyRelationTone(types);
+      const bidirectional = entry.dirAB && entry.dirBA;
+      // Always orient unidirectional edges from real author card -> real target card
+      const flip = !bidirectional && entry.dirBA && !entry.dirAB;
+      const sourceId = flip ? entry.bId : entry.aId;
+      const targetId = flip ? entry.aId : entry.bId;
+      const rolesOnSource = Array.from(flip ? entry.rolesOnB : entry.rolesOnA);
+      const rolesOnTarget = Array.from(flip ? entry.rolesOnA : entry.rolesOnB);
+
+      const isEquivalence = types.length > 0 && types.every((t) => isEquivalenceRelationType(t));
+      const directionalSrc = rolesOnSource.filter(
+        (t) =>
+          !isEquivalenceRelationType(t) &&
+          !isSymmetricRelationType(t) &&
+          !isCombinedPairRelationType(t)
+      );
+      const directionalTgt = rolesOnTarget.filter(
+        (t) =>
+          !isEquivalenceRelationType(t) &&
+          !isSymmetricRelationType(t) &&
+          !isCombinedPairRelationType(t)
+      );
+      const sharedCenterTypes = types.filter(
+        (t) =>
+          isEquivalenceRelationType(t) ||
+          isSymmetricRelationType(t) ||
+          isCombinedPairRelationType(t)
+      );
+
+      let sourceEndLabel: string | undefined;
+      let targetEndLabel: string | undefined;
+      let sourceEndInferred = false;
+      let targetEndInferred = false;
+      let centerLabel: string | undefined;
+
+      if (isEquivalence) {
+        centerLabel = `≡ ${types[0] || '同一人物'}`;
+      } else if (directionalSrc.length > 0 || directionalTgt.length > 0) {
+        sourceEndLabel =
+          directionalSrc.length > 0 ? directionalSrc.slice(0, 2).join('/') : undefined;
+        targetEndLabel =
+          directionalTgt.length > 0 ? directionalTgt.slice(0, 2).join('/') : undefined;
+
+        // Auto-pair asymmetric bidirectional roles when only one card recorded a directional type
+        if (!sourceEndLabel && directionalTgt.length > 0) {
+          const inferred = inferInverseRelationType(directionalTgt[0]);
+          if (inferred) {
+            sourceEndLabel = inferred;
+            sourceEndInferred = true;
+          }
+        } else if (!targetEndLabel && directionalSrc.length > 0) {
+          const inferred = inferInverseRelationType(directionalSrc[0]);
+          if (inferred) {
+            targetEndLabel = inferred;
+            targetEndInferred = true;
+          }
+        }
+
+        if (sharedCenterTypes.length > 0) {
+          centerLabel =
+            sharedCenterTypes.slice(0, 2).join(' / ') +
+            (sharedCenterTypes.length > 2 ? '…' : '');
+        }
+      } else {
+        centerLabel = types.slice(0, 2).join(' / ') + (types.length > 2 ? '…' : '');
+      }
+
+      const sentenceSet = new Set<string>();
+      for (const n of entry.notes) {
+        sentenceSet.add(formatRelationSentence(n.fromName, n.toName, n.type));
+      }
+
       edges.push({
         id: pairKey,
-        sourceId: entry.aId,
-        targetId: entry.bId,
+        sourceId,
+        targetId,
         label: types.slice(0, 2).join(' / ') + (types.length > 2 ? '…' : ''),
+        sourceEndLabel,
+        targetEndLabel,
+        sourceEndInferred,
+        targetEndInferred,
+        centerLabel,
+        isEquivalence,
         types,
         notes: entry.notes,
-        bidirectional: entry.dirAB && entry.dirBA,
-        color: RELATION_TONE_META[tone].color,
+        summarySentences: Array.from(sentenceSet),
+        bidirectional,
+        color: isEquivalence ? '#64748B' : RELATION_TONE_META[tone].color,
         categoryKey: tone,
         curveIndex: 0,
         curveTotal: 1,
@@ -1269,54 +1560,13 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     []
   );
 
-  // Reset selections when switching book
-  useEffect(() => {
-    setSelectedNodeId(null);
-    setSelectedEdgeId(null);
-    setHoveredNodeId(null);
-    setRelationFilter('all');
-    setSearchQuery('');
-  }, [activeBook?.id]);
-
-  // Initialize / update node positions cleanly
-  useEffect(() => {
-    if (!activeBook) return;
-    const saved = loadSavedPositions(activeBook.id);
-    const hasAnySaved = visibleGraph.nodes.some((n) => saved[n.id]);
-    const autoPos = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
-    if (hasAnySaved && layoutMode === 'force') {
-      const merged: Record<string, { x: number; y: number }> = {};
-      for (const n of visibleGraph.nodes) {
-        merged[n.id] = saved[n.id] || autoPos[n.id] || { x: 0, y: 0 };
-      }
-      setPositions(merged);
-      setHasCustomPos(true);
-    } else {
-      setPositions(autoPos);
-      setHasCustomPos(false);
-    }
-    // Fit view gently after switching book or layout
-    const raf = requestAnimationFrame(() => {
-      fitToViewport(autoPos, visibleGraph.nodes);
-    });
-    return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeBook?.id, layoutMode, relationFilter, showIsolated, showGhostNodes]);
-
-  // Also ensure newly added nodes get placed without scrambling existing dragged positions
-  useEffect(() => {
-    if (visibleGraph.nodes.length === 0) return;
-    setPositions((prev) => {
-      const missing = visibleGraph.nodes.filter((n) => !prev[n.id]);
-      if (missing.length === 0) return prev;
-      const auto = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
-      const next = { ...prev };
-      for (const n of missing) {
-        next[n.id] = auto[n.id] || { x: 0, y: 0 };
-      }
-      return next;
-    });
-  }, [visibleGraph.nodes, visibleGraph.edges, layoutMode, computeLayout, selectedNodeId]);
+  const activeSnapshot = useMemo(
+    () =>
+      layoutStore.activeSnapshotId
+        ? layoutStore.snapshots.find((s) => s.id === layoutStore.activeSnapshotId) || null
+        : null,
+    [layoutStore]
+  );
 
   const fitToViewport = useCallback(
     (posMap: Record<string, { x: number; y: number }>, nodes: GraphNode[]) => {
@@ -1344,13 +1594,413 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     []
   );
 
+  const applySavedState = useCallback(
+    (
+      state: GraphLayoutState,
+      options: {
+        currentMode: LayoutMode;
+        currentFilter: string;
+        currentIsolated: boolean;
+        currentGhost: boolean;
+        shouldFitIfNoSaved?: boolean;
+      }
+    ) => {
+      const depsChanged =
+        state.layoutMode !== options.currentMode ||
+        state.relationFilter !== options.currentFilter ||
+        state.showIsolated !== options.currentIsolated ||
+        state.showGhostNodes !== options.currentGhost;
+      if (depsChanged) {
+        skipNextAutoLayoutRef.current = true;
+      }
+      setLayoutMode(state.layoutMode);
+      setRelationFilter(state.relationFilter);
+      setShowIsolated(state.showIsolated);
+      setShowGhostNodes(state.showGhostNodes);
+
+      const savedPos = state.positions || {};
+      const hasAnySaved = Object.keys(savedPos).length > 0;
+      const autoPos = computeLayout(
+        state.layoutMode,
+        rawGraph.nodes,
+        rawGraph.edges,
+        selectedNodeId
+      );
+      if (hasAnySaved) {
+        const merged: Record<string, { x: number; y: number }> = { ...savedPos };
+        for (const n of rawGraph.nodes) {
+          if (!merged[n.id]) {
+            merged[n.id] = autoPos[n.id] || { x: 0, y: 0 };
+          }
+        }
+        setPositions(merged);
+        setZoom(state.zoom);
+        setPan(state.pan);
+        setHasCustomPos(true);
+      } else {
+        setPositions(autoPos);
+        setHasCustomPos(false);
+        if (options.shouldFitIfNoSaved) {
+          requestAnimationFrame(() => fitToViewport(autoPos, rawGraph.nodes));
+        }
+      }
+      dirtyInSessionRef.current = false;
+      setHasUnsavedChanges(false);
+    },
+    [computeLayout, fitToViewport, rawGraph.edges, rawGraph.nodes, selectedNodeId]
+  );
+
+  // Initialize book layout store & restore active snapshot / working layout when switching book
+  useEffect(() => {
+    if (!activeBook) return;
+    if (initializedBookRef.current === activeBook.id) return;
+    initializedBookRef.current = activeBook.id;
+
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setHoveredNodeId(null);
+    setSearchQuery('');
+    setSnapshotMenuOpen(false);
+    setRenamingSnapshotId(null);
+    setConfirmDeleteSnapshotId(null);
+    dirtyInSessionRef.current = false;
+    setHasUnsavedChanges(false);
+
+    const store = loadBookGraphLayoutStore(activeBook.id);
+    setLayoutStore(store);
+
+    const initialSnap = store.activeSnapshotId
+      ? store.snapshots.find((s) => s.id === store.activeSnapshotId)
+      : undefined;
+    const stateToRestore = initialSnap || store.workingLayout;
+
+    if (stateToRestore && Object.keys(stateToRestore.positions).length > 0) {
+      applySavedState(stateToRestore, {
+        currentMode: layoutMode,
+        currentFilter: relationFilter,
+        currentIsolated: showIsolated,
+        currentGhost: showGhostNodes,
+      });
+    } else {
+      const depsChanged =
+        layoutMode !== 'force' || relationFilter !== 'all' || !showIsolated || !showGhostNodes;
+      if (depsChanged) {
+        skipNextAutoLayoutRef.current = true;
+      }
+      setLayoutMode('force');
+      setRelationFilter('all');
+      setShowIsolated(true);
+      setShowGhostNodes(true);
+      const autoPos = computeLayout('force', rawGraph.nodes, rawGraph.edges, null);
+      setPositions(autoPos);
+      setHasCustomPos(false);
+      requestAnimationFrame(() => fitToViewport(autoPos, visibleGraph.nodes));
+    }
+
+    // Hydrate from portable Tauri desktop storage if newer data exists
+    const targetBookId = activeBook.id;
+    void hydrateBookGraphLayoutStoreFromDesktop(targetBookId).then((diskStore) => {
+      if (!diskStore || initializedBookRef.current !== targetBookId) return;
+      if (dirtyInSessionRef.current) return;
+      setLayoutStore(diskStore);
+      const snap = diskStore.activeSnapshotId
+        ? diskStore.snapshots.find((s) => s.id === diskStore.activeSnapshotId)
+        : undefined;
+      const restore = snap || diskStore.workingLayout;
+      if (restore && Object.keys(restore.positions).length > 0) {
+        applySavedState(restore, {
+          currentMode: layoutMode,
+          currentFilter: relationFilter,
+          currentIsolated: showIsolated,
+          currentGhost: showGhostNodes,
+        });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBook?.id]);
+
+  // Recompute auto layout whenever the user manually switches layout mode or visibility filters
+  const isFirstAutoEffectRef = useRef(true);
+  useEffect(() => {
+    if (isFirstAutoEffectRef.current) {
+      isFirstAutoEffectRef.current = false;
+      return;
+    }
+    if (skipNextAutoLayoutRef.current) {
+      skipNextAutoLayoutRef.current = false;
+      return;
+    }
+    if (!activeBook) return;
+    const autoPos = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
+    setPositions(autoPos);
+    setHasCustomPos(false);
+    dirtyInSessionRef.current = true;
+    setHasUnsavedChanges(true);
+    const raf = requestAnimationFrame(() => {
+      fitToViewport(autoPos, visibleGraph.nodes);
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutMode, relationFilter, showIsolated, showGhostNodes]);
+
+  // Also ensure newly added nodes get placed without scrambling existing dragged positions
+  useEffect(() => {
+    if (visibleGraph.nodes.length === 0) return;
+    setPositions((prev) => {
+      const missing = visibleGraph.nodes.filter((n) => !prev[n.id]);
+      if (missing.length === 0) return prev;
+      const auto = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
+      const next = { ...prev };
+      for (const n of missing) {
+        next[n.id] = auto[n.id] || { x: 0, y: 0 };
+      }
+      return next;
+    });
+  }, [visibleGraph.nodes, visibleGraph.edges, layoutMode, computeLayout, selectedNodeId]);
+
+  const buildCurrentLayoutState = useCallback((): GraphLayoutState => {
+    return {
+      layoutMode,
+      relationFilter,
+      showIsolated,
+      showGhostNodes,
+      zoom: Number(zoom.toFixed(2)),
+      pan: { x: Math.round(pan.x), y: Math.round(pan.y) },
+      positions: roundPositions(positions),
+      updatedAt: Date.now(),
+    };
+  }, [layoutMode, pan.x, pan.y, positions, relationFilter, showGhostNodes, showIsolated, zoom]);
+
+  const persistStore = useCallback(
+    (next: BookGraphLayoutStore) => {
+      if (!activeBook) return;
+      setLayoutStore(next);
+      saveBookGraphLayoutStore(activeBook.id, next);
+    },
+    [activeBook]
+  );
+
+  const handleSaveCurrentLayout = useCallback(() => {
+    if (!activeBook) return;
+    const state = buildCurrentLayoutState();
+    if (activeSnapshot) {
+      const updatedSnapshots = layoutStore.snapshots.map((s) =>
+        s.id === activeSnapshot.id
+          ? {
+              ...s,
+              ...state,
+              nodeCount: visibleGraph.nodes.length,
+            }
+          : s
+      );
+      persistStore({
+        workingLayout: state,
+        activeSnapshotId: activeSnapshot.id,
+        snapshots: updatedSnapshots,
+      });
+      showToast(`已保存到快照「${activeSnapshot.name}」`);
+    } else {
+      persistStore({
+        workingLayout: state,
+        activeSnapshotId: null,
+        snapshots: layoutStore.snapshots,
+      });
+      showToast('已保存当前布局');
+    }
+    dirtyInSessionRef.current = false;
+    setHasUnsavedChanges(false);
+    setHasCustomPos(true);
+    flashSaved();
+  }, [
+    activeBook,
+    activeSnapshot,
+    buildCurrentLayoutState,
+    flashSaved,
+    layoutStore.snapshots,
+    persistStore,
+    showToast,
+    visibleGraph.nodes.length,
+  ]);
+
+  const handleCreateSnapshot = useCallback(
+    (rawName?: string) => {
+      if (!activeBook) return;
+      const trimmed = (rawName ?? newSnapshotName).trim();
+      const name = (trimmed || buildNextSnapshotName(layoutStore.snapshots, layoutMode)).slice(0, 48);
+      const state = buildCurrentLayoutState();
+      const newSnap: GraphLayoutSnapshot = {
+        ...state,
+        id: createSnapshotId(),
+        name,
+        createdAt: state.updatedAt,
+        nodeCount: visibleGraph.nodes.length,
+      };
+      const nextSnapshots = [newSnap, ...layoutStore.snapshots].slice(0, 30);
+      persistStore({
+        workingLayout: state,
+        activeSnapshotId: newSnap.id,
+        snapshots: nextSnapshots,
+      });
+      setNewSnapshotName('');
+      dirtyInSessionRef.current = false;
+      setHasUnsavedChanges(false);
+      setHasCustomPos(true);
+      flashSaved();
+      showToast(`已创建快照「${newSnap.name}」`);
+    },
+    [
+      activeBook,
+      buildCurrentLayoutState,
+      flashSaved,
+      layoutMode,
+      layoutStore.snapshots,
+      newSnapshotName,
+      persistStore,
+      showToast,
+      visibleGraph.nodes.length,
+    ]
+  );
+
+  const handleLoadSnapshot = useCallback(
+    (snap: GraphLayoutSnapshot) => {
+      if (!activeBook) return;
+      applySavedState(snap, {
+        currentMode: layoutMode,
+        currentFilter: relationFilter,
+        currentIsolated: showIsolated,
+        currentGhost: showGhostNodes,
+      });
+      persistStore({
+        ...layoutStore,
+        workingLayout: {
+          layoutMode: snap.layoutMode,
+          relationFilter: snap.relationFilter,
+          showIsolated: snap.showIsolated,
+          showGhostNodes: snap.showGhostNodes,
+          zoom: snap.zoom,
+          pan: snap.pan,
+          positions: snap.positions,
+          updatedAt: snap.updatedAt,
+        },
+        activeSnapshotId: snap.id,
+      });
+      setConfirmDeleteSnapshotId(null);
+      setSnapshotMenuOpen(false);
+      showToast(`已切换至快照「${snap.name}」`);
+    },
+    [
+      activeBook,
+      applySavedState,
+      layoutMode,
+      layoutStore,
+      persistStore,
+      relationFilter,
+      showGhostNodes,
+      showIsolated,
+      showToast,
+    ]
+  );
+
+  const handleOverwriteSnapshot = useCallback(
+    (snap: GraphLayoutSnapshot) => {
+      if (!activeBook) return;
+      const state = buildCurrentLayoutState();
+      const updatedSnapshots = layoutStore.snapshots.map((s) =>
+        s.id === snap.id
+          ? {
+              ...s,
+              ...state,
+              nodeCount: visibleGraph.nodes.length,
+            }
+          : s
+      );
+      persistStore({
+        workingLayout: state,
+        activeSnapshotId: snap.id,
+        snapshots: updatedSnapshots,
+      });
+      dirtyInSessionRef.current = false;
+      setHasUnsavedChanges(false);
+      setHasCustomPos(true);
+      flashSaved();
+      showToast(`已更新快照「${snap.name}」`);
+    },
+    [
+      activeBook,
+      buildCurrentLayoutState,
+      flashSaved,
+      layoutStore.snapshots,
+      persistStore,
+      showToast,
+      visibleGraph.nodes.length,
+    ]
+  );
+
+  const handleCommitRenameSnapshot = useCallback(
+    (snapId: string) => {
+      const nextName = renameDraft.trim().slice(0, 48);
+      setRenamingSnapshotId(null);
+      if (!nextName) return;
+      const updatedSnapshots = layoutStore.snapshots.map((s) =>
+        s.id === snapId ? { ...s, name: nextName, updatedAt: Date.now() } : s
+      );
+      persistStore({
+        ...layoutStore,
+        snapshots: updatedSnapshots,
+      });
+      showToast(`已重命名为「${nextName}」`);
+    },
+    [layoutStore, persistStore, renameDraft, showToast]
+  );
+
+  const handleDuplicateSnapshot = useCallback(
+    (snap: GraphLayoutSnapshot) => {
+      const now = Date.now();
+      const copy: GraphLayoutSnapshot = {
+        ...snap,
+        id: createSnapshotId(),
+        name: `${snap.name} 副本`.slice(0, 48),
+        positions: roundPositions(snap.positions),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const idx = layoutStore.snapshots.findIndex((s) => s.id === snap.id);
+      const nextSnapshots = [...layoutStore.snapshots];
+      nextSnapshots.splice(Math.max(0, idx + 1), 0, copy);
+      persistStore({
+        ...layoutStore,
+        snapshots: nextSnapshots.slice(0, 30),
+      });
+      showToast(`已复制快照「${copy.name}」`);
+    },
+    [layoutStore, persistStore, showToast]
+  );
+
+  const handleDeleteSnapshot = useCallback(
+    (snap: GraphLayoutSnapshot) => {
+      const nextSnapshots = layoutStore.snapshots.filter((s) => s.id !== snap.id);
+      const nextActiveId =
+        layoutStore.activeSnapshotId === snap.id ? null : layoutStore.activeSnapshotId;
+      persistStore({
+        ...layoutStore,
+        activeSnapshotId: nextActiveId,
+        snapshots: nextSnapshots,
+      });
+      setConfirmDeleteSnapshotId(null);
+      showToast(`已删除快照「${snap.name}」`);
+    },
+    [layoutStore, persistStore, showToast]
+  );
+
   const handleRelayout = () => {
     if (!activeBook) return;
-    clearSavedPositions(activeBook.id);
     const fresh = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
     setPositions(fresh);
     setHasCustomPos(false);
+    dirtyInSessionRef.current = true;
+    setHasUnsavedChanges(true);
     fitToViewport(fresh, visibleGraph.nodes);
+    showToast('已重新排布，满意后可点击「保存布局」或存为快照');
   };
 
   // Search matching (matches name, courtesyName, aliases, or role)
@@ -1387,6 +2037,11 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     [selectedEdgeId, visibleGraph.edges]
   );
 
+  const hoveredEdge = useMemo(
+    () => (hoveredEdgeId ? visibleGraph.edges.find((e) => e.id === hoveredEdgeId) || null : null),
+    [hoveredEdgeId, visibleGraph.edges]
+  );
+
   const selectedNodeRelations = useMemo(() => {
     if (!selectedNode) return [];
     const out: {
@@ -1394,6 +2049,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       otherNode: GraphNode;
       types: string[];
       notes: { fromName: string; toName: string; type: string; note: string }[];
+      summarySentences: string[];
+      isEquivalence: boolean;
       color: string;
     }[] = [];
     for (const e of visibleGraph.edges) {
@@ -1401,7 +2058,15 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       const otherId = e.sourceId === selectedNode.id ? e.targetId : e.sourceId;
       const otherNode = visibleGraph.nodes.find((n) => n.id === otherId);
       if (!otherNode) continue;
-      out.push({ edgeId: e.id, otherNode, types: e.types, notes: e.notes, color: e.color });
+      out.push({
+        edgeId: e.id,
+        otherNode,
+        types: e.types,
+        notes: e.notes,
+        summarySentences: e.summarySentences,
+        isEquivalence: e.isEquivalence,
+        color: e.color,
+      });
     }
     return out;
   }, [selectedNode, visibleGraph.edges, visibleGraph.nodes]);
@@ -1466,10 +2131,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     if (drag.kind === 'node' && drag.nodeId) {
       if (drag.moved && activeBook) {
         setHasCustomPos(true);
-        setPositions((prev) => {
-          savePositions(activeBook.id, prev);
-          return prev;
-        });
+        dirtyInSessionRef.current = true;
+        setHasUnsavedChanges(true);
       } else {
         setSelectedNodeId((prev) => (prev === drag.nodeId ? null : drag.nodeId!));
         setSelectedEdgeId(null);
@@ -1519,17 +2182,64 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     const esc = (s: string) =>
       s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+    const renderEndPillSvg = (
+      x: number,
+      y: number,
+      raw: string,
+      color: string,
+      inferred?: boolean
+    ) => {
+      const txt = raw.length > 6 ? `${raw.slice(0, 5)}…` : raw;
+      const pw = Math.max(26, Math.min(78, txt.length * 10 + 12));
+      const dashAttr = inferred ? ' stroke-dasharray="2.5 2"' : '';
+      const op = inferred ? '0.45' : '0.6';
+      const fw = inferred ? '500' : '600';
+      return `<rect x="${x - pw / 2}" y="${y - 8.5}" width="${pw}" height="17" rx="5" fill="#ffffff" stroke="${color}" stroke-opacity="${op}" stroke-width="1"${dashAttr} />
+        <text x="${x}" y="${y + 3.2}" text-anchor="middle" font-size="9.5" font-weight="${fw}" fill="${color}" fill-opacity="${inferred ? '0.82' : '1'}" font-family="sans-serif">${esc(txt)}</text>`;
+    };
+
     const edgeSvg = visibleGraph.edges
       .map((e) => {
         const route = edgeRoutes.get(e.id);
         if (!route) return '';
-        const dash = e.bidirectional ? '' : ' stroke-dasharray="4 3"';
-        const lw = Math.max(42, Math.min(126, e.label.length * 11 + 14));
-        return `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="1.25" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"${dash} />
-          <circle cx="${route.ax}" cy="${route.ay}" r="2.5" fill="#ffffff" stroke="${e.color}" stroke-width="1.25" />
-          <circle cx="${route.bx}" cy="${route.by}" r="${e.bidirectional ? 2.5 : 2.2}" fill="${e.bidirectional ? '#ffffff' : e.color}" stroke="${e.color}" stroke-width="1.25" />
-          <rect x="${route.lx - lw / 2}" y="${route.ly - 9}" width="${lw}" height="18" rx="5" fill="#ffffff" stroke="${e.color}" stroke-opacity="0.45" />
-          <text x="${route.lx}" y="${route.ly + 3.5}" text-anchor="middle" font-size="10" fill="${e.color}" font-family="sans-serif">${esc(e.label)}</text>`;
+        const dash = e.bidirectional || e.isEquivalence ? '' : ' stroke-dasharray="4 3"';
+        const lineSvg = e.isEquivalence
+          ? `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round" />
+             <path d="${route.d}" fill="none" stroke="#FAFBFD" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />`
+          : `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="1.25" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"${dash} />`;
+        const dotsSvg = e.isEquivalence
+          ? `<circle cx="${route.ax}" cy="${route.ay}" r="2.6" fill="#ffffff" stroke="${e.color}" stroke-width="1.4" />
+             <circle cx="${route.bx}" cy="${route.by}" r="2.6" fill="#ffffff" stroke="${e.color}" stroke-width="1.4" />`
+          : `<circle cx="${route.ax}" cy="${route.ay}" r="2.5" fill="#ffffff" stroke="${e.color}" stroke-width="1.25" />
+             <circle cx="${route.bx}" cy="${route.by}" r="${e.bidirectional ? 2.5 : 2.3}" fill="${e.bidirectional ? '#ffffff' : e.color}" stroke="${e.color}" stroke-width="1.25" />`;
+        const centerSvg = e.centerLabel
+          ? (() => {
+              const lw = Math.max(42, Math.min(126, e.centerLabel.length * 11 + 14));
+              return `<rect x="${route.lx - lw / 2}" y="${route.ly - 9}" width="${lw}" height="18" rx="5" fill="#ffffff" stroke="${e.color}" stroke-opacity="0.45" />
+                <text x="${route.lx}" y="${route.ly + 3.5}" text-anchor="middle" font-size="10" fill="${e.color}" font-family="sans-serif">${esc(e.centerLabel)}</text>`;
+            })()
+          : '';
+        const srcEndSvg =
+          e.sourceEndLabel && route.sourceLabelPos
+            ? renderEndPillSvg(
+                route.sourceLabelPos.x,
+                route.sourceLabelPos.y,
+                e.sourceEndLabel,
+                e.color,
+                e.sourceEndInferred
+              )
+            : '';
+        const tgtEndSvg =
+          e.targetEndLabel && route.targetLabelPos
+            ? renderEndPillSvg(
+                route.targetLabelPos.x,
+                route.targetLabelPos.y,
+                e.targetEndLabel,
+                e.color,
+                e.targetEndInferred
+              )
+            : '';
+        return `${lineSvg}\n${dotsSvg}\n${centerSvg}\n${srcEndSvg}\n${tgtEndSvg}`;
       })
       .join('\n');
 
@@ -1797,8 +2507,283 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
 
           <button
             type="button"
+            onClick={handleSaveCurrentLayout}
+            disabled={visibleGraph.nodes.length === 0}
+            title={
+              activeSnapshot
+                ? `保存当前修改到快照「${activeSnapshot.name}」`
+                : '保存当前画布布局'
+            }
+            className={`relative h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 transition-colors disabled:opacity-40 ${
+              justSaved
+                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                : hasUnsavedChanges
+                  ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/60'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {justSaved ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <Save className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden lg:inline">{justSaved ? '已保存' : '保存布局'}</span>
+            {hasUnsavedChanges && !justSaved && (
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+            )}
+          </button>
+
+          <div ref={snapshotMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setSnapshotMenuOpen((v) => !v);
+                setRenamingSnapshotId(null);
+                setConfirmDeleteSnapshotId(null);
+              }}
+              title="管理多个布局快照"
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 transition-colors ${
+                snapshotMenuOpen || activeSnapshot
+                  ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span className="max-w-[84px] truncate hidden sm:inline">
+                {activeSnapshot ? activeSnapshot.name : '快照'}
+              </span>
+              {layoutStore.snapshots.length > 0 && (
+                <span className="px-1 min-w-[16px] h-4 rounded text-[10px] font-mono-num bg-indigo-100/90 dark:bg-indigo-900/70 text-indigo-700 dark:text-indigo-300 inline-flex items-center justify-center">
+                  {layoutStore.snapshots.length}
+                </span>
+              )}
+              <ChevronDown className="w-3 h-3 opacity-70 shrink-0" />
+            </button>
+
+            {snapshotMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-80 sm:w-[340px] rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl z-40 overflow-hidden">
+                <div className="px-3 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-indigo-500" />
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      布局快照
+                    </span>
+                    <span className="text-[11px] text-slate-400 font-mono-num">
+                      {layoutStore.snapshots.length}/30
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSnapshotMenuOpen(false);
+                      setRenamingSnapshotId(null);
+                      setConfirmDeleteSnapshotId(null);
+                    }}
+                    className="p-0.5 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* New snapshot form */}
+                <form
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    handleCreateSnapshot();
+                  }}
+                  className="p-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={newSnapshotName}
+                    onChange={(ev) => setNewSnapshotName(ev.target.value)}
+                    placeholder={`输入名称（默认：${buildNextSnapshotName(layoutStore.snapshots, layoutMode)}）`}
+                    maxLength={48}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                  />
+                  <button
+                    type="submit"
+                    disabled={visibleGraph.nodes.length === 0}
+                    className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1 shrink-0 disabled:opacity-40"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>存为快照</span>
+                  </button>
+                </form>
+
+                {/* Snapshot list */}
+                <div className="max-h-[300px] overflow-y-auto p-1.5 space-y-1">
+                  {layoutStore.snapshots.length === 0 ? (
+                    <div className="py-7 px-4 text-center space-y-1">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        暂无布局快照
+                      </p>
+                      <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+                        调整好节点位置、布局或筛选后，可保存多个快照方便随时切换对照。
+                      </p>
+                    </div>
+                  ) : (
+                    layoutStore.snapshots.map((snap) => {
+                      const isActive = layoutStore.activeSnapshotId === snap.id;
+                      const isRenaming = renamingSnapshotId === snap.id;
+                      const isConfirmDelete = confirmDeleteSnapshotId === snap.id;
+                      return (
+                        <div
+                          key={snap.id}
+                          className={`group rounded-lg border px-2.5 py-2 transition-colors ${
+                            isActive
+                              ? 'border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/40'
+                              : 'border-transparent hover:border-slate-200 dark:hover:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          {isRenaming ? (
+                            <form
+                              onSubmit={(ev) => {
+                                ev.preventDefault();
+                                handleCommitRenameSnapshot(snap.id);
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                autoFocus
+                                type="text"
+                                value={renameDraft}
+                                maxLength={48}
+                                onChange={(ev) => setRenameDraft(ev.target.value)}
+                                onKeyDown={(ev) => {
+                                  if (ev.key === 'Escape') {
+                                    ev.stopPropagation();
+                                    setRenamingSnapshotId(null);
+                                  }
+                                }}
+                                className="flex-1 min-w-0 h-7 px-2 rounded-md border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                              />
+                              <button
+                                type="submit"
+                                className="h-7 px-2 rounded-md bg-indigo-600 text-white text-[11px] font-medium hover:bg-indigo-700 shrink-0"
+                              >
+                                确定
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleLoadSnapshot(snap)}
+                                className="flex-1 min-w-0 text-left space-y-0.5"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      isActive
+                                        ? 'bg-indigo-500'
+                                        : 'bg-slate-300 dark:bg-slate-600'
+                                    }`}
+                                  />
+                                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                    {snap.name}
+                                  </span>
+                                  {isActive && hasUnsavedChanges && (
+                                    <span className="text-[10px] text-amber-600 dark:text-amber-400 shrink-0">
+                                      未保存
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3 text-[10.5px] text-slate-400 dark:text-slate-500">
+                                  <span>{getLayoutModeLabel(snap.layoutMode)}</span>
+                                  <span>·</span>
+                                  <span className="font-mono-num">{snap.nodeCount} 人物</span>
+                                  {snap.relationFilter !== 'all' && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-indigo-500 dark:text-indigo-400">
+                                        {snap.relationFilter}
+                                      </span>
+                                    </>
+                                  )}
+                                  <span>·</span>
+                                  <span className="font-mono-num">
+                                    {formatSnapshotTime(snap.updatedAt)}
+                                  </span>
+                                </div>
+                              </button>
+
+                              {isConfirmDelete ? (
+                                <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteSnapshot(snap)}
+                                    className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-medium"
+                                  >
+                                    删除
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteSnapshotId(null)}
+                                    className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-700"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-0.5 shrink-0 opacity-75 group-hover:opacity-100 transition-opacity pt-0.5">
+                                  <button
+                                    type="button"
+                                    title="用当前画布覆盖此快照"
+                                    onClick={() => handleOverwriteSnapshot(snap)}
+                                    className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/60"
+                                  >
+                                    <Save className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="重命名快照"
+                                    onClick={() => {
+                                      setRenamingSnapshotId(snap.id);
+                                      setRenameDraft(snap.name);
+                                      setConfirmDeleteSnapshotId(null);
+                                    }}
+                                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700"
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="复制快照"
+                                    onClick={() => handleDuplicateSnapshot(snap)}
+                                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="删除快照"
+                                    onClick={() => setConfirmDeleteSnapshotId(snap.id)}
+                                    className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="px-3 py-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 text-[10.5px] text-slate-400 dark:text-slate-500">
+                  快照记录节点位置、排布模式、筛选条件与缩放视角
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
             onClick={handleRelayout}
-            title={hasCustomPos ? '清除手动拖拽位置并重新排布' : '重新自动排布'}
+            title={hasCustomPos ? '重新自动排布（不会删除已保存快照）' : '重新自动排布'}
             className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs inline-flex items-center gap-1"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -1887,29 +2872,54 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                   viewportRef.current ? viewportRef.current.clientHeight / 2 : 340
                 }) scale(${zoom})`}
               >
-                {/* Relationship Edges (annotation-style rounded orthogonal leader lines) */}
+                {/* Relationship Edges (annotation-style rounded orthogonal lines with dual-end role micro-labels) */}
                 {visibleGraph.edges.map((edge) => {
                   const route = edgeRoutes.get(edge.id);
                   if (!route) return null;
 
                   const isEdgeSelected = selectedEdgeId === edge.id;
+                  const isEdgeHovered = hoveredEdgeId === edge.id;
                   const isEdgeConnectedToFocus =
                     focusNodeId !== null &&
                     (edge.sourceId === focusNodeId || edge.targetId === focusNodeId);
                   const isDimmed =
-                    (focusNodeId !== null && !isEdgeConnectedToFocus && !isEdgeSelected) ||
+                    (hoveredEdgeId !== null && !isEdgeHovered && !isEdgeSelected) ||
+                    (hoveredEdgeId === null &&
+                      focusNodeId !== null &&
+                      !isEdgeConnectedToFocus &&
+                      !isEdgeSelected) ||
                     (searchMatchedIds !== null &&
                       !searchMatchedIds.has(edge.sourceId) &&
                       !searchMatchedIds.has(edge.targetId));
 
-                  const isActive = isEdgeSelected || isEdgeConnectedToFocus;
-                  const displayLabel =
-                    edge.label.length > 9 ? `${edge.label.slice(0, 8)}…` : edge.label;
-                  const labelW = Math.max(40, Math.min(126, displayLabel.length * 11 + 14));
+                  const isActive = isEdgeSelected || isEdgeHovered || isEdgeConnectedToFocus;
+                  const centerText = edge.centerLabel
+                    ? edge.centerLabel.length > 9
+                      ? `${edge.centerLabel.slice(0, 8)}…`
+                      : edge.centerLabel
+                    : null;
+                  const centerW = centerText
+                    ? Math.max(40, Math.min(126, centerText.length * 11 + 14))
+                    : 0;
+
+                  const srcEndText = edge.sourceEndLabel
+                    ? edge.sourceEndLabel.length > 6
+                      ? `${edge.sourceEndLabel.slice(0, 5)}…`
+                      : edge.sourceEndLabel
+                    : null;
+                  const tgtEndText = edge.targetEndLabel
+                    ? edge.targetEndLabel.length > 6
+                      ? `${edge.targetEndLabel.slice(0, 5)}…`
+                      : edge.targetEndLabel
+                    : null;
 
                   return (
                     <g
                       key={edge.id}
+                      onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                      onMouseLeave={() =>
+                        setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))
+                      }
                       onClick={(ev) => {
                         ev.stopPropagation();
                         setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
@@ -1923,67 +2933,184 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                         d={route.d}
                         fill="none"
                         stroke="transparent"
-                        strokeWidth={14}
+                        strokeWidth={16}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
-                      {/* Editorial hairline rounded orthogonal leader path */}
-                      <path
-                        d={route.d}
-                        fill="none"
-                        stroke={edge.color}
-                        strokeWidth={isActive ? 1.8 : 1.25}
-                        strokeOpacity={isActive ? 0.94 : 0.7}
-                        strokeDasharray={edge.bidirectional ? undefined : '4 3'}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                      {/* Flush endpoint dots matching reading canvas annotation leader lines */}
+
+                      {edge.isEquivalence ? (
+                        <>
+                          {/* Double-line equivalence connector for 同一人物 */}
+                          <path
+                            d={route.d}
+                            fill="none"
+                            stroke={edge.color}
+                            strokeWidth={isActive ? 4.4 : 3.8}
+                            strokeOpacity={isActive ? 0.9 : 0.6}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          <path
+                            d={route.d}
+                            fill="none"
+                            className="stroke-[#F8FAFC] dark:stroke-slate-950"
+                            strokeWidth={isActive ? 1.8 : 1.5}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </>
+                      ) : (
+                        /* Editorial hairline rounded orthogonal leader path */
+                        <path
+                          d={route.d}
+                          fill="none"
+                          stroke={edge.color}
+                          strokeWidth={isActive ? 1.9 : 1.25}
+                          strokeOpacity={isActive ? 0.96 : 0.72}
+                          strokeDasharray={edge.bidirectional ? undefined : '4 3'}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+
+                      {/* Flush endpoint dots (source = hollow dot; target = hollow if bidirectional/equiv, solid if unidirectional) */}
                       <circle
                         cx={route.ax}
                         cy={route.ay}
-                        r={isActive ? 2.8 : 2.5}
+                        r={isActive ? 2.9 : 2.5}
                         className="fill-white dark:fill-slate-900"
                         stroke={edge.color}
-                        strokeWidth={1.25}
+                        strokeWidth={1.3}
                         strokeOpacity={isActive ? 1 : 0.9}
                       />
                       <circle
                         cx={route.bx}
                         cy={route.by}
-                        r={edge.bidirectional ? (isActive ? 2.8 : 2.5) : isActive ? 2.5 : 2.2}
-                        className={edge.bidirectional ? 'fill-white dark:fill-slate-900' : undefined}
-                        fill={edge.bidirectional ? undefined : edge.color}
-                        fillOpacity={edge.bidirectional ? undefined : isActive ? 1 : 0.9}
-                        stroke={edge.bidirectional ? edge.color : undefined}
-                        strokeWidth={edge.bidirectional ? 1.25 : undefined}
-                        strokeOpacity={edge.bidirectional ? (isActive ? 1 : 0.9) : undefined}
+                        r={
+                          edge.bidirectional || edge.isEquivalence
+                            ? isActive
+                              ? 2.9
+                              : 2.5
+                            : isActive
+                              ? 2.8
+                              : 2.4
+                        }
+                        className={
+                          edge.bidirectional || edge.isEquivalence
+                            ? 'fill-white dark:fill-slate-900'
+                            : undefined
+                        }
+                        fill={edge.bidirectional || edge.isEquivalence ? undefined : edge.color}
+                        fillOpacity={
+                          edge.bidirectional || edge.isEquivalence ? undefined : isActive ? 1 : 0.95
+                        }
+                        stroke={
+                          edge.bidirectional || edge.isEquivalence ? edge.color : undefined
+                        }
+                        strokeWidth={
+                          edge.bidirectional || edge.isEquivalence ? 1.3 : undefined
+                        }
+                        strokeOpacity={
+                          edge.bidirectional || edge.isEquivalence ? (isActive ? 1 : 0.9) : undefined
+                        }
                       />
 
-                      {/* Relation label chip seated on flat mid-segment */}
-                      <g transform={`translate(${route.lx}, ${route.ly})`}>
-                        <rect
-                          x={-labelW / 2}
-                          y={-9}
-                          width={labelW}
-                          height={18}
-                          rx={5}
-                          className="fill-white dark:fill-slate-900"
-                          stroke={edge.color}
-                          strokeOpacity={isActive ? 0.85 : 0.4}
-                          strokeWidth={isActive ? 1.25 : 0.9}
-                        />
-                        <text
-                          y={3.3}
-                          textAnchor="middle"
-                          fontSize={10}
-                          fontWeight={isActive ? 600 : 500}
-                          fill={edge.color}
-                          className="select-none pointer-events-none"
-                        >
-                          {displayLabel}
-                        </text>
-                      </g>
+                      {/* Centered pill for symmetric, combined, or equivalence links */}
+                      {centerText && (
+                        <g transform={`translate(${route.lx}, ${route.ly})`}>
+                          <rect
+                            x={-centerW / 2}
+                            y={-9}
+                            width={centerW}
+                            height={18}
+                            rx={5}
+                            className="fill-white dark:fill-slate-900"
+                            stroke={edge.color}
+                            strokeOpacity={isActive ? 0.9 : edge.isEquivalence ? 0.65 : 0.42}
+                            strokeWidth={isActive ? 1.3 : edge.isEquivalence ? 1.15 : 0.9}
+                          />
+                          <text
+                            y={3.3}
+                            textAnchor="middle"
+                            fontSize={10}
+                            fontWeight={isActive || edge.isEquivalence ? 600 : 500}
+                            fill={edge.color}
+                            className="select-none pointer-events-none"
+                          >
+                            {centerText}
+                          </text>
+                        </g>
+                      )}
+
+                      {/* Dual-end micro-label hugging source node (sourceId's role) */}
+                      {srcEndText && route.sourceLabelPos && (() => {
+                        const pw = Math.max(26, Math.min(78, srcEndText.length * 10 + 12));
+                        const inferred = Boolean(edge.sourceEndInferred);
+                        return (
+                          <g transform={`translate(${route.sourceLabelPos.x}, ${route.sourceLabelPos.y})`}>
+                            <rect
+                              x={-pw / 2}
+                              y={-8.5}
+                              width={pw}
+                              height={17}
+                              rx={5}
+                              className="fill-white dark:fill-slate-900"
+                              stroke={edge.color}
+                              strokeOpacity={
+                                isActive ? (inferred ? 0.8 : 0.94) : inferred ? 0.45 : 0.6
+                              }
+                              strokeWidth={isActive ? 1.25 : 0.95}
+                              strokeDasharray={inferred ? '2.5 2' : undefined}
+                            />
+                            <text
+                              y={3.2}
+                              textAnchor="middle"
+                              fontSize={9.5}
+                              fontWeight={inferred ? 500 : 600}
+                              fill={edge.color}
+                              fillOpacity={inferred ? (isActive ? 0.95 : 0.78) : 1}
+                              className="select-none pointer-events-none"
+                            >
+                              {srcEndText}
+                            </text>
+                          </g>
+                        );
+                      })()}
+
+                      {/* Dual-end micro-label hugging target node (targetId's role) */}
+                      {tgtEndText && route.targetLabelPos && (() => {
+                        const pw = Math.max(26, Math.min(78, tgtEndText.length * 10 + 12));
+                        const inferred = Boolean(edge.targetEndInferred);
+                        return (
+                          <g transform={`translate(${route.targetLabelPos.x}, ${route.targetLabelPos.y})`}>
+                            <rect
+                              x={-pw / 2}
+                              y={-8.5}
+                              width={pw}
+                              height={17}
+                              rx={5}
+                              className="fill-white dark:fill-slate-900"
+                              stroke={edge.color}
+                              strokeOpacity={
+                                isActive ? (inferred ? 0.8 : 0.94) : inferred ? 0.45 : 0.6
+                              }
+                              strokeWidth={isActive ? 1.25 : 0.95}
+                              strokeDasharray={inferred ? '2.5 2' : undefined}
+                            />
+                            <text
+                              y={3.2}
+                              textAnchor="middle"
+                              fontSize={9.5}
+                              fontWeight={inferred ? 500 : 600}
+                              fill={edge.color}
+                              fillOpacity={inferred ? (isActive ? 0.95 : 0.78) : 1}
+                              className="select-none pointer-events-none"
+                            >
+                              {tgtEndText}
+                            </text>
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })}
@@ -2125,6 +3252,32 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
             </svg>
           )}
 
+          {/* Subtle Toast Notice or Hover Edge Semantic Tooltip */}
+          {toastMessage ? (
+            <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-3 z-30 px-3 py-1.5 rounded-full bg-slate-900/90 dark:bg-slate-100/95 text-white dark:text-slate-900 text-xs font-medium shadow-md flex items-center gap-1.5 whitespace-nowrap">
+              <Check className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600 shrink-0" />
+              <span>{toastMessage}</span>
+            </div>
+          ) : (
+            hoveredEdge &&
+            hoveredEdge.summarySentences.length > 0 && (
+              <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-3 z-30 px-3.5 py-1.5 rounded-full bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-md flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 max-w-[90%]">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: hoveredEdge.color }}
+                />
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  {hoveredEdge.summarySentences.join(' · ')}
+                  {hoveredEdge.sourceEndInferred && hoveredEdge.sourceEndLabel
+                    ? `（对端自动标注：${hoveredEdge.sourceEndLabel}）`
+                    : hoveredEdge.targetEndInferred && hoveredEdge.targetEndLabel
+                      ? `（对端自动标注：${hoveredEdge.targetEndLabel}）`
+                      : ''}
+                </span>
+              </div>
+            )
+          )}
+
           {/* Subtle Bottom Legend */}
           {visibleGraph.nodes.length > 0 && (
             <div className="pointer-events-none absolute left-3 bottom-3 hidden sm:flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 rounded-xl bg-white/85 dark:bg-slate-900/85 backdrop-blur-xs border border-slate-200/70 dark:border-slate-800 text-[10.5px] text-slate-500 dark:text-slate-400">
@@ -2140,8 +3293,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                 )
               )}
               <span className="text-slate-300 dark:text-slate-700">|</span>
-              <span>实线：双向 · 虚线：单向</span>
-              <span>拖拽节点可保存布局</span>
+              <span>实线：双向已录 · 虚线：单侧记录 · 双线：同一人物</span>
+              <span>虚框标签：自动补全对端称谓</span>
             </div>
           )}
         </div>
@@ -2265,11 +3418,17 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                                 className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 text-white"
                                 style={{ backgroundColor: item.color }}
                               >
-                                {item.types.join(' / ')}
+                                {item.isEquivalence ? '同一人物' : item.types.join(' / ')}
                               </span>
                             </div>
+                            {item.summarySentences.length > 0 && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                                {item.summarySentences.join('；')}
+                              </p>
+                            )}
                             {item.notes.some((n) => n.note) && (
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2">
+                              <p className="text-[10.5px] text-slate-400 dark:text-slate-500 leading-snug line-clamp-2">
+                                备注：
                                 {item.notes
                                   .filter((n) => n.note)
                                   .map((n) => n.note)
@@ -2363,12 +3522,22 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                   <div className="min-w-0">
                     <div className="text-[11px] text-slate-400 flex items-center gap-1">
                       <Sparkles className="w-3 h-3" />
-                      <span>{selectedEdge.bidirectional ? '双向人物关系' : '单向人物关系'}</span>
+                      <span>
+                        {selectedEdge.isEquivalence
+                          ? '同一人物（等价关联）'
+                          : selectedEdge.bidirectional
+                            ? '双向人物关系'
+                            : '单向人物关系'}
+                      </span>
                     </div>
                     <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">
                       {visibleGraph.nodes.find((n) => n.id === selectedEdge.sourceId)?.name}
                       <span className="mx-1.5 text-slate-400">
-                        {selectedEdge.bidirectional ? '↔' : '→'}
+                        {selectedEdge.isEquivalence
+                          ? '≡'
+                          : selectedEdge.bidirectional
+                            ? '↔'
+                            : '→'}
                       </span>
                       {visibleGraph.nodes.find((n) => n.id === selectedEdge.targetId)?.name}
                     </h2>
@@ -2394,24 +3563,27 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+                  {(selectedEdge.sourceEndInferred || selectedEdge.targetEndInferred) && (
+                    <div className="rounded-xl bg-indigo-50/70 dark:bg-indigo-950/35 border border-indigo-200/70 dark:border-indigo-900/70 px-3 py-2 text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed">
+                      当前仅一侧人物卡录入了关系，图上虚框标签为自动补全的对端称谓（
+                      {selectedEdge.sourceEndInferred
+                        ? `${visibleGraph.nodes.find((n) => n.id === selectedEdge.sourceId)?.name || '该人物'}：${selectedEdge.sourceEndLabel}`
+                        : `${visibleGraph.nodes.find((n) => n.id === selectedEdge.targetId)?.name || '该人物'}：${selectedEdge.targetEndLabel}`}
+                      ），在另一张人物卡补录后会自动转为实框精确称谓。
+                    </div>
+                  )}
                   {selectedEdge.notes.map((entry, idx) => (
                     <div
                       key={idx}
                       className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/70 p-3 space-y-1 text-xs"
                     >
-                      <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                        <span className="font-semibold text-slate-800 dark:text-slate-100">
-                          {entry.fromName}
-                        </span>
-                        <span>→</span>
-                        <span className="font-semibold text-slate-800 dark:text-slate-100">
-                          {entry.toName}
-                        </span>
-                        <span className="ml-auto text-[11px] font-medium" style={{ color: selectedEdge.color }}>
-                          {entry.type}
-                        </span>
+                      <div className="font-semibold text-slate-800 dark:text-slate-100">
+                        {formatRelationSentence(entry.fromName, entry.toName, entry.type)}
                       </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                      <div className="text-[11px] text-slate-400">
+                        记录于「{entry.fromName}」人物卡
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed pt-0.5">
                         {entry.note || '无附加说明'}
                       </p>
                     </div>
