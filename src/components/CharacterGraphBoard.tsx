@@ -205,6 +205,59 @@ function clearSavedPositions(bookId: string) {
   }
 }
 
+/** Iteratively separate any overlapping padded node rectangles so cards never stack. */
+function resolveNodeOverlaps(
+  nodes: GraphNode[],
+  pos: Record<string, { x: number; y: number }>,
+  padX = 48,
+  padY = 44
+) {
+  const minW = NODE_W + padX;
+  const minH = NODE_H + padY;
+  const n = nodes.length;
+  for (let iter = 0; iter < 50; iter++) {
+    let moved = false;
+    for (let i = 0; i < n; i++) {
+      const a = pos[nodes[i].id];
+      if (!a) continue;
+      for (let j = i + 1; j < n; j++) {
+        const b = pos[nodes[j].id];
+        if (!b) continue;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        const absX = Math.abs(dx);
+        const absY = Math.abs(dy);
+        if (absX < minW && absY < minH) {
+          if (absX < 0.1 && absY < 0.1) {
+            dx = (j % 2 === 0 ? 1 : -1) * 1;
+            dy = 1;
+          }
+          const ox = minW - absX;
+          const oy = minH - absY;
+          if (ox < oy) {
+            const sx = dx >= 0 ? 1 : -1;
+            const shift = ox / 2 + 1;
+            a.x -= sx * shift;
+            b.x += sx * shift;
+          } else {
+            const sy = dy >= 0 ? 1 : -1;
+            const shift = oy / 2 + 1;
+            a.y -= sy * shift;
+            b.y += sy * shift;
+          }
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  for (const node of nodes) {
+    if (pos[node.id]) {
+      pos[node.id] = { x: Math.round(pos[node.id].x), y: Math.round(pos[node.id].y) };
+    }
+  }
+}
+
 /** Compute deterministic force-directed coordinates centered at (0, 0). */
 function computeForceLayout(nodes: GraphNode[], edges: GraphEdge[]): Record<string, { x: number; y: number }> {
   const n = nodes.length;
@@ -315,6 +368,8 @@ function computeForceLayout(nodes: GraphNode[], edges: GraphEdge[]): Record<stri
     }
   }
 
+  resolveNodeOverlaps(nodes, pos, 54, 48);
+
   // Round and center bounding box around (0, 0)
   const xs = Object.values(pos).map((p) => p.x);
   const ys = Object.values(pos).map((p) => p.y);
@@ -348,6 +403,7 @@ function computeCircleLayout(nodes: GraphNode[]): Record<string, { x: number; y:
       y: Math.round(Math.sin(angle) * ry),
     };
   });
+  resolveNodeOverlaps(nodes, pos, 44, 40);
   return pos;
 }
 
@@ -421,20 +477,513 @@ function computeRadialLayout(
       };
     });
   }
+  resolveNodeOverlaps(nodes, pos, 48, 44);
   return pos;
 }
 
-/** Compute where a ray from center to target exits a rounded rectangle of size (w, h). */
-function getRectAnchor(cx: number, cy: number, tx: number, ty: number, w: number, h: number) {
-  const dx = tx - cx;
-  const dy = ty - cy;
-  if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return { x: cx, y: cy };
-  const hw = w / 2 + 4;
-  const hh = h / 2 + 4;
-  const scaleX = Math.abs(dx) > 0.001 ? hw / Math.abs(dx) : Infinity;
-  const scaleY = Math.abs(dy) > 0.001 ? hh / Math.abs(dy) : Infinity;
-  const scale = Math.min(scaleX, scaleY);
-  return { x: cx + dx * scale, y: cy + dy * scale };
+type NodeSide = 'left' | 'right' | 'top' | 'bottom';
+
+interface EdgeRoute {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  lx: number;
+  ly: number;
+  d: string;
+}
+
+function buildRoundedElbowPath(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  horizontalFirst: boolean,
+  midOffset = 0
+): { d: string; lx: number; ly: number } {
+  const dx = bx - ax;
+  const dy = by - ay;
+
+  if (horizontalFirst) {
+    if (Math.abs(dy) <= 2) {
+      return {
+        d: `M ${ax} ${ay} L ${bx} ${ay}`,
+        lx: Math.round((ax + bx) / 2),
+        ly: ay,
+      };
+    }
+    const dirX = dx >= 0 ? 1 : -1;
+    const dirY = dy >= 0 ? 1 : -1;
+    const minX = Math.min(ax, bx);
+    const maxX = Math.max(ax, bx);
+    const rawMidX = (ax + bx) / 2 + midOffset;
+    const cx = Math.round(
+      maxX - minX >= 20 ? Math.max(minX + 10, Math.min(maxX - 10, rawMidX)) : (ax + bx) / 2
+    );
+    const r = Math.max(
+      0,
+      Math.round(Math.min(10, Math.abs(dy) / 2, Math.abs(cx - ax), Math.abs(bx - cx)))
+    );
+    if (r < 2) {
+      return {
+        d: `M ${ax} ${ay} L ${cx} ${ay} L ${cx} ${by} L ${bx} ${by}`,
+        lx: cx,
+        ly: Math.round((ay + by) / 2),
+      };
+    }
+    return {
+      d: [
+        `M ${ax} ${ay}`,
+        `L ${cx - dirX * r} ${ay}`,
+        `Q ${cx} ${ay} ${cx} ${ay + dirY * r}`,
+        `L ${cx} ${by - dirY * r}`,
+        `Q ${cx} ${by} ${cx + dirX * r} ${by}`,
+        `L ${bx} ${by}`,
+      ].join(' '),
+      lx: cx,
+      ly: Math.round((ay + by) / 2),
+    };
+  }
+
+  // Vertical-first orthogonal elbow
+  if (Math.abs(dx) <= 2) {
+    return {
+      d: `M ${ax} ${ay} L ${ax} ${by}`,
+      lx: ax,
+      ly: Math.round((ay + by) / 2),
+    };
+  }
+  const dirX = dx >= 0 ? 1 : -1;
+  const dirY = dy >= 0 ? 1 : -1;
+  const minY = Math.min(ay, by);
+  const maxY = Math.max(ay, by);
+  const rawMidY = (ay + by) / 2 + midOffset;
+  const cy = Math.round(
+    maxY - minY >= 20 ? Math.max(minY + 10, Math.min(maxY - 10, rawMidY)) : (ay + by) / 2
+  );
+  const r = Math.max(
+    0,
+    Math.round(Math.min(10, Math.abs(dx) / 2, Math.abs(cy - ay), Math.abs(by - cy)))
+  );
+  if (r < 2) {
+    return {
+      d: `M ${ax} ${ay} L ${ax} ${cy} L ${bx} ${cy} L ${bx} ${by}`,
+      lx: Math.round((ax + bx) / 2),
+      ly: cy,
+    };
+  }
+  return {
+    d: [
+      `M ${ax} ${ay}`,
+      `L ${ax} ${cy - dirY * r}`,
+      `Q ${ax} ${cy} ${ax + dirX * r} ${cy}`,
+      `L ${bx - dirX * r} ${cy}`,
+      `Q ${bx} ${cy} ${bx} ${cy + dirY * r}`,
+      `L ${bx} ${by}`,
+    ].join(' '),
+    lx: Math.round((ax + bx) / 2),
+    ly: cy,
+  };
+}
+
+type RouteShape = 'HZ' | 'VZ' | 'LHV' | 'LVH';
+
+interface OrthoSeg {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+interface RectBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+function rectsOverlap(a: RectBox, b: RectBox): boolean {
+  return a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+}
+
+function segmentIntersectsRect(s: OrthoSeg, r: RectBox): boolean {
+  const minX = Math.min(s.x1, s.x2);
+  const maxX = Math.max(s.x1, s.x2);
+  const minY = Math.min(s.y1, s.y2);
+  const maxY = Math.max(s.y1, s.y2);
+  return maxX > r.x1 && minX < r.x2 && maxY > r.y1 && minY < r.y2;
+}
+
+function segmentsCross(a: OrthoSeg, b: OrthoSeg): boolean {
+  const aHorz = Math.abs(a.y1 - a.y2) < 1;
+  const bHorz = Math.abs(b.y1 - b.y2) < 1;
+  if (aHorz === bHorz) return false;
+  const h = aHorz ? a : b;
+  const v = aHorz ? b : a;
+  const hMinX = Math.min(h.x1, h.x2);
+  const hMaxX = Math.max(h.x1, h.x2);
+  const vMinY = Math.min(v.y1, v.y2);
+  const vMaxY = Math.max(v.y1, v.y2);
+  return v.x1 > hMinX + 4 && v.x1 < hMaxX - 4 && h.y1 > vMinY + 4 && h.y1 < vMaxY - 4;
+}
+
+function buildLCornerPath(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  horizontalFirst: boolean
+): { d: string; segs: OrthoSeg[]; lx: number; ly: number } {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dirX = dx >= 0 ? 1 : -1;
+  const dirY = dy >= 0 ? 1 : -1;
+  const r = Math.max(0, Math.round(Math.min(12, Math.abs(dx) / 2, Math.abs(dy) / 2)));
+
+  if (horizontalFirst) {
+    const segs: OrthoSeg[] = [
+      { x1: ax, y1: ay, x2: bx, y2: ay },
+      { x1: bx, y1: ay, x2: bx, y2: by },
+    ];
+    const useHorzLabel = Math.abs(dx) >= Math.abs(dy) * 0.9;
+    const lx = useHorzLabel ? Math.round((ax + bx) / 2) : bx;
+    const ly = useHorzLabel ? ay : Math.round((ay + by) / 2);
+    if (r < 2) {
+      return { d: `M ${ax} ${ay} L ${bx} ${ay} L ${bx} ${by}`, segs, lx, ly };
+    }
+    return {
+      d: `M ${ax} ${ay} L ${bx - dirX * r} ${ay} Q ${bx} ${ay} ${bx} ${ay + dirY * r} L ${bx} ${by}`,
+      segs,
+      lx,
+      ly,
+    };
+  }
+
+  const segs: OrthoSeg[] = [
+    { x1: ax, y1: ay, x2: ax, y2: by },
+    { x1: ax, y1: by, x2: bx, y2: by },
+  ];
+  const useHorzLabel = Math.abs(dx) >= Math.abs(dy) * 0.9;
+  const lx = useHorzLabel ? Math.round((ax + bx) / 2) : ax;
+  const ly = useHorzLabel ? by : Math.round((ay + by) / 2);
+  if (r < 2) {
+    return { d: `M ${ax} ${ay} L ${ax} ${by} L ${bx} ${by}`, segs, lx, ly };
+  }
+  return {
+    d: `M ${ax} ${ay} L ${ax} ${by - dirY * r} Q ${ax} ${by} ${ax + dirX * r} ${by} L ${bx} ${by}`,
+    segs,
+    lx,
+    ly,
+  };
+}
+
+function getSidePairForShape(
+  dx: number,
+  dy: number,
+  shape: RouteShape
+): { sideA: NodeSide; sideB: NodeSide } {
+  const hOut: NodeSide = dx >= 0 ? 'right' : 'left';
+  const hIn: NodeSide = dx >= 0 ? 'left' : 'right';
+  const vOut: NodeSide = dy >= 0 ? 'bottom' : 'top';
+  const vIn: NodeSide = dy >= 0 ? 'top' : 'bottom';
+  if (shape === 'HZ') return { sideA: hOut, sideB: hIn };
+  if (shape === 'VZ') return { sideA: vOut, sideB: vIn };
+  if (shape === 'LHV') return { sideA: hOut, sideB: vIn };
+  return { sideA: vOut, sideB: hIn };
+}
+
+function getPortPoint(pos: { x: number; y: number }, side: NodeSide, offset: number, w: number, h: number) {
+  if (side === 'left') return { x: Math.round(pos.x - w / 2), y: Math.round(pos.y + offset) };
+  if (side === 'right') return { x: Math.round(pos.x + w / 2), y: Math.round(pos.y + offset) };
+  if (side === 'top') return { x: Math.round(pos.x + offset), y: Math.round(pos.y - h / 2) };
+  return { x: Math.round(pos.x + offset), y: Math.round(pos.y + h / 2) };
+}
+
+function buildSegmentsForShape(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  shape: RouteShape
+): { d: string; segs: OrthoSeg[]; lx: number; ly: number } {
+  if (shape === 'LHV') return buildLCornerPath(ax, ay, bx, by, true);
+  if (shape === 'LVH') return buildLCornerPath(ax, ay, bx, by, false);
+
+  const horizontalFirst = shape === 'HZ';
+  const { d, lx, ly } = buildRoundedElbowPath(ax, ay, bx, by, horizontalFirst, 0);
+  let segs: OrthoSeg[];
+  if (horizontalFirst) {
+    if (Math.abs(by - ay) <= 2) {
+      segs = [{ x1: ax, y1: ay, x2: bx, y2: ay }];
+    } else {
+      const cx = Math.round((ax + bx) / 2);
+      segs = [
+        { x1: ax, y1: ay, x2: cx, y2: ay },
+        { x1: cx, y1: ay, x2: cx, y2: by },
+        { x1: cx, y1: by, x2: bx, y2: by },
+      ];
+    }
+  } else if (Math.abs(bx - ax) <= 2) {
+    segs = [{ x1: ax, y1: ay, x2: ax, y2: by }];
+  } else {
+    const cy = Math.round((ay + by) / 2);
+    segs = [
+      { x1: ax, y1: ay, x2: ax, y2: cy },
+      { x1: ax, y1: cy, x2: bx, y2: cy },
+      { x1: bx, y1: cy, x2: bx, y2: by },
+    ];
+  }
+  return { d, segs, lx, ly };
+}
+
+/** Pick the least crowded label spot along the edge's longest flat orthogonal segment. */
+function pickLabelPosition(
+  segs: OrthoSeg[],
+  labelText: string,
+  nodeBoxes: RectBox[],
+  placedLabels: RectBox[],
+  excludeIdxA: RectBox | null,
+  excludeIdxB: RectBox | null
+): { lx: number; ly: number; box: RectBox } {
+  const halfW = Math.max(22, Math.min(64, (labelText.length * 11 + 14) / 2));
+  const halfH = 10;
+
+  const ranked = [...segs].sort(
+    (s1, s2) =>
+      Math.hypot(s2.x2 - s2.x1, s2.y2 - s2.y1) - Math.hypot(s1.x2 - s1.x1, s1.y2 - s1.y1)
+  );
+  const candidatesT = [0.5, 0.35, 0.65, 0.25, 0.75];
+
+  let best: { lx: number; ly: number; box: RectBox; cost: number } | null = null;
+  for (let sIdx = 0; sIdx < Math.min(2, ranked.length); sIdx++) {
+    const s = ranked[sIdx];
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    if (len < 28 && sIdx > 0) continue;
+    for (const t of candidatesT) {
+      const lx = Math.round(s.x1 + (s.x2 - s.x1) * t);
+      const ly = Math.round(s.y1 + (s.y2 - s.y1) * t);
+      const box: RectBox = {
+        x1: lx - halfW - 3,
+        y1: ly - halfH - 3,
+        x2: lx + halfW + 3,
+        y2: ly + halfH + 3,
+      };
+      let cost = sIdx * 12 + Math.abs(t - 0.5) * 20;
+      for (const nb of nodeBoxes) {
+        if (nb === excludeIdxA || nb === excludeIdxB) continue;
+        if (rectsOverlap(box, nb)) cost += 400;
+      }
+      for (const lb of placedLabels) {
+        if (rectsOverlap(box, lb)) cost += 260;
+      }
+      if (!best || cost < best.cost) best = { lx, ly, box, cost };
+      if (cost === 0) return { lx, ly, box };
+    }
+  }
+  return best
+    ? { lx: best.lx, ly: best.ly, box: best.box }
+    : {
+        lx: Math.round((segs[0].x1 + segs[0].x2) / 2),
+        ly: Math.round((segs[0].y1 + segs[0].y2) / 2),
+        box: { x1: 0, y1: 0, x2: 0, y2: 0 },
+      };
+}
+
+/**
+ * Smart crossing-minimizing orthogonal router:
+ * - Processes shortest edges first so neighboring cards keep crisp direct rails.
+ * - Evaluates Z-shape (HZ/VZ) and single-elbow L-shape (LHV/LVH) candidates against
+ *   intermediate card rectangles, already-routed segments, and label collisions.
+ * - Spreads shared-side ports sorted by neighbor coordinate without swapping rails.
+ */
+function computeOrthogonalEdgeRoutes(
+  edges: GraphEdge[],
+  positions: Record<string, { x: number; y: number }>,
+  w: number,
+  h: number
+): Map<string, EdgeRoute> {
+  const routes = new Map<string, EdgeRoute>();
+  const nodeBoxMap = new Map<string, RectBox>();
+  for (const [id, p] of Object.entries(positions)) {
+    nodeBoxMap.set(id, {
+      x1: p.x - w / 2 - 4,
+      y1: p.y - h / 2 - 4,
+      x2: p.x + w / 2 + 4,
+      y2: p.y + h / 2 + 4,
+    });
+  }
+  const allNodeBoxes = Array.from(nodeBoxMap.values());
+
+  // Shortest edges first so nearby pairs get clean direct lines
+  const sortedEdges = [...edges]
+    .filter((e) => positions[e.sourceId] && positions[e.targetId])
+    .sort((e1, e2) => {
+      const d1 = Math.hypot(
+        positions[e1.targetId].x - positions[e1.sourceId].x,
+        positions[e1.targetId].y - positions[e1.sourceId].y
+      );
+      const d2 = Math.hypot(
+        positions[e2.targetId].x - positions[e2.sourceId].x,
+        positions[e2.targetId].y - positions[e2.sourceId].y
+      );
+      return d1 - d2;
+    });
+
+  const sideUsage = new Map<string, number>();
+  const routedSegs: OrthoSeg[] = [];
+  const chosenShapes = new Map<string, { shape: RouteShape; sideA: NodeSide; sideB: NodeSide }>();
+
+  const bumpSide = (nodeId: string, side: NodeSide) => {
+    const key = `${nodeId}:${side}`;
+    sideUsage.set(key, (sideUsage.get(key) || 0) + 1);
+  };
+
+  for (const edge of sortedEdges) {
+    const pa = positions[edge.sourceId];
+    const pb = positions[edge.targetId];
+    const dx = pb.x - pa.x;
+    const dy = pb.y - pa.y;
+    const boxA = nodeBoxMap.get(edge.sourceId)!;
+    const boxB = nodeBoxMap.get(edge.targetId)!;
+
+    const shapes: RouteShape[] = ['HZ', 'VZ'];
+    if (Math.abs(dx) >= w * 0.52 && Math.abs(dy) >= h * 0.9) {
+      shapes.push('LHV', 'LVH');
+    }
+
+    let bestShape: RouteShape = Math.abs(dx) >= Math.abs(dy) * 0.8 ? 'HZ' : 'VZ';
+    let bestCost = Infinity;
+    let bestSegs: OrthoSeg[] = [];
+
+    for (const shape of shapes) {
+      const { sideA, sideB } = getSidePairForShape(dx, dy, shape);
+      const p1 = getPortPoint(pa, sideA, 0, w, h);
+      const p2 = getPortPoint(pb, sideB, 0, w, h);
+      const { segs } = buildSegmentsForShape(p1.x, p1.y, p2.x, p2.y, shape);
+
+      let cost = 0;
+      // Strongly avoid passing through intermediate cards
+      for (const s of segs) {
+        for (const nb of allNodeBoxes) {
+          if (nb === boxA || nb === boxB) continue;
+          if (segmentIntersectsRect(s, nb)) cost += 1200;
+        }
+        // Avoid crossing already-routed edges
+        for (const prev of routedSegs) {
+          if (segmentsCross(s, prev)) cost += 220;
+        }
+      }
+      // Prefer less-crowded ports on cards
+      cost += (sideUsage.get(`${edge.sourceId}:${sideA}`) || 0) * 45;
+      cost += (sideUsage.get(`${edge.targetId}:${sideB}`) || 0) * 45;
+      // Mild preference for single-bend L-shapes when clean, and matching dominant axis
+      if (shape === 'LHV' || shape === 'LVH') cost -= 18;
+      if (shape === 'HZ' && Math.abs(dx) < Math.abs(dy) * 0.65) cost += 24;
+      if (shape === 'VZ' && Math.abs(dy) < Math.abs(dx) * 0.65) cost += 24;
+
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestShape = shape;
+        bestSegs = segs;
+      }
+    }
+
+    const { sideA, sideB } = getSidePairForShape(dx, dy, bestShape);
+    chosenShapes.set(edge.id, { shape: bestShape, sideA, sideB });
+    bumpSide(edge.sourceId, sideA);
+    bumpSide(edge.targetId, sideB);
+    routedSegs.push(...bestSegs);
+  }
+
+  // Pass 2: distribute ports evenly along each node side sorted by opposite node coordinate
+  const sideBuckets = new Map<string, { edgeId: string; isSource: boolean; otherCoord: number }[]>();
+  const pushPort = (nodeId: string, side: NodeSide, edgeId: string, isSource: boolean, otherCoord: number) => {
+    const key = `${nodeId}:${side}`;
+    let list = sideBuckets.get(key);
+    if (!list) {
+      list = [];
+      sideBuckets.set(key, list);
+    }
+    list.push({ edgeId, isSource, otherCoord });
+  };
+
+  for (const edge of sortedEdges) {
+    const meta = chosenShapes.get(edge.id)!;
+    const pa = positions[edge.sourceId];
+    const pb = positions[edge.targetId];
+    pushPort(
+      edge.sourceId,
+      meta.sideA,
+      edge.id,
+      true,
+      meta.sideA === 'left' || meta.sideA === 'right' ? pb.y : pb.x
+    );
+    pushPort(
+      edge.targetId,
+      meta.sideB,
+      edge.id,
+      false,
+      meta.sideB === 'left' || meta.sideB === 'right' ? pa.y : pa.x
+    );
+  }
+
+  const finalAnchors = new Map<string, { ax?: number; ay?: number; bx?: number; by?: number }>();
+  for (const [key, list] of sideBuckets.entries()) {
+    const sep = key.lastIndexOf(':');
+    const nodeId = key.slice(0, sep);
+    const side = key.slice(sep + 1) as NodeSide;
+    const pos = positions[nodeId];
+    if (!pos) continue;
+
+    list.sort((s1, s2) => s1.otherCoord - s2.otherCoord);
+    const k = list.length;
+    const isVertSide = side === 'left' || side === 'right';
+    const maxSpan = isVertSide ? Math.min(18, (k - 1) * 9) : Math.min(54, (k - 1) * 20);
+    list.forEach((slot, idx) => {
+      const offset = k <= 1 ? 0 : -maxSpan + (2 * maxSpan * idx) / (k - 1);
+      const pt = getPortPoint(pos, side, offset, w, h);
+      const rec = finalAnchors.get(slot.edgeId) || {};
+      if (slot.isSource) {
+        rec.ax = pt.x;
+        rec.ay = pt.y;
+      } else {
+        rec.bx = pt.x;
+        rec.by = pt.y;
+      }
+      finalAnchors.set(slot.edgeId, rec);
+    });
+  }
+
+  const placedLabels: RectBox[] = [];
+  for (const edge of sortedEdges) {
+    const meta = chosenShapes.get(edge.id)!;
+    const anc = finalAnchors.get(edge.id);
+    if (!anc || anc.ax === undefined || anc.ay === undefined || anc.bx === undefined || anc.by === undefined) {
+      continue;
+    }
+    const { d, segs } = buildSegmentsForShape(anc.ax, anc.ay, anc.bx, anc.by, meta.shape);
+    const displayLabel = edge.label.length > 9 ? `${edge.label.slice(0, 8)}…` : edge.label;
+    const labelPos = pickLabelPosition(
+      segs,
+      displayLabel,
+      allNodeBoxes,
+      placedLabels,
+      nodeBoxMap.get(edge.sourceId) || null,
+      nodeBoxMap.get(edge.targetId) || null
+    );
+    placedLabels.push(labelPos.box);
+    routes.set(edge.id, {
+      ax: anc.ax,
+      ay: anc.ay,
+      bx: anc.bx,
+      by: anc.by,
+      lx: labelPos.lx,
+      ly: labelPos.ly,
+      d,
+    });
+  }
+
+  return routes;
 }
 
 export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
@@ -952,6 +1501,11 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     setZoom(Number(nextZoom.toFixed(2)));
   };
 
+  const edgeRoutes = useMemo(
+    () => computeOrthogonalEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H),
+    [visibleGraph.edges, positions]
+  );
+
   const handleExportSvg = () => {
     if (!svgRef.current || !activeBook || visibleGraph.nodes.length === 0) return;
     const pts = visibleGraph.nodes.map((n) => positions[n.id] || { x: 0, y: 0 });
@@ -967,16 +1521,15 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
 
     const edgeSvg = visibleGraph.edges
       .map((e) => {
-        const a = positions[e.sourceId];
-        const b = positions[e.targetId];
-        if (!a || !b) return '';
-        const p1 = getRectAnchor(a.x, a.y, b.x, b.y, NODE_W, NODE_H);
-        const p2 = getRectAnchor(b.x, b.y, a.x, a.y, NODE_W, NODE_H);
-        const mx = (p1.x + p2.x) / 2;
-        const my = (p1.y + p2.y) / 2;
-        return `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${e.color}" stroke-width="1.6" stroke-opacity="0.78" />
-          <rect x="${mx - 28}" y="${my - 10}" width="56" height="20" rx="6" fill="#ffffff" stroke="${e.color}" stroke-opacity="0.45" />
-          <text x="${mx}" y="${my + 4}" text-anchor="middle" font-size="11" fill="#334155" font-family="sans-serif">${esc(e.label)}</text>`;
+        const route = edgeRoutes.get(e.id);
+        if (!route) return '';
+        const dash = e.bidirectional ? '' : ' stroke-dasharray="4 3"';
+        const lw = Math.max(42, Math.min(126, e.label.length * 11 + 14));
+        return `<path d="${route.d}" fill="none" stroke="${e.color}" stroke-width="1.25" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"${dash} />
+          <circle cx="${route.ax}" cy="${route.ay}" r="2.5" fill="#ffffff" stroke="${e.color}" stroke-width="1.25" />
+          <circle cx="${route.bx}" cy="${route.by}" r="${e.bidirectional ? 2.5 : 2.2}" fill="${e.bidirectional ? '#ffffff' : e.color}" stroke="${e.color}" stroke-width="1.25" />
+          <rect x="${route.lx - lw / 2}" y="${route.ly - 9}" width="${lw}" height="18" rx="5" fill="#ffffff" stroke="${e.color}" stroke-opacity="0.45" />
+          <text x="${route.lx}" y="${route.ly + 3.5}" text-anchor="middle" font-size="10" fill="${e.color}" font-family="sans-serif">${esc(e.label)}</text>`;
       })
       .join('\n');
 
@@ -1334,16 +1887,10 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                   viewportRef.current ? viewportRef.current.clientHeight / 2 : 340
                 }) scale(${zoom})`}
               >
-                {/* Relationship Edges */}
+                {/* Relationship Edges (annotation-style rounded orthogonal leader lines) */}
                 {visibleGraph.edges.map((edge) => {
-                  const pa = positions[edge.sourceId];
-                  const pb = positions[edge.targetId];
-                  if (!pa || !pb) return null;
-
-                  const a = getRectAnchor(pa.x, pa.y, pb.x, pb.y, NODE_W, NODE_H);
-                  const b = getRectAnchor(pb.x, pb.y, pa.x, pa.y, NODE_W, NODE_H);
-                  const mx = (a.x + b.x) / 2;
-                  const my = (a.y + b.y) / 2;
+                  const route = edgeRoutes.get(edge.id);
+                  if (!route) return null;
 
                   const isEdgeSelected = selectedEdgeId === edge.id;
                   const isEdgeConnectedToFocus =
@@ -1355,7 +1902,10 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                       !searchMatchedIds.has(edge.sourceId) &&
                       !searchMatchedIds.has(edge.targetId));
 
-                  const labelW = Math.max(42, Math.min(130, edge.label.length * 12 + 16));
+                  const isActive = isEdgeSelected || isEdgeConnectedToFocus;
+                  const displayLabel =
+                    edge.label.length > 9 ? `${edge.label.slice(0, 8)}…` : edge.label;
+                  const labelW = Math.max(40, Math.min(126, displayLabel.length * 11 + 14));
 
                   return (
                     <g
@@ -1368,52 +1918,70 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                       className="cursor-pointer transition-opacity duration-150"
                       style={{ opacity: isDimmed ? 0.14 : 1 }}
                     >
-                      {/* Wide transparent hit line */}
-                      <line
-                        x1={a.x}
-                        y1={a.y}
-                        x2={b.x}
-                        y2={b.y}
+                      {/* Wide transparent hit path */}
+                      <path
+                        d={route.d}
+                        fill="none"
                         stroke="transparent"
                         strokeWidth={14}
-                      />
-                      <line
-                        x1={a.x}
-                        y1={a.y}
-                        x2={b.x}
-                        y2={b.y}
-                        stroke={edge.color}
-                        strokeWidth={isEdgeSelected || isEdgeConnectedToFocus ? 2.4 : 1.5}
-                        strokeOpacity={isEdgeSelected || isEdgeConnectedToFocus ? 0.95 : 0.62}
-                        strokeDasharray={edge.bidirectional ? undefined : '5 3'}
                         strokeLinecap="round"
+                        strokeLinejoin="round"
                       />
-                      {/* Endpoint dots */}
-                      <circle cx={a.x} cy={a.y} r={2.5} fill={edge.color} fillOpacity={0.85} />
-                      <circle cx={b.x} cy={b.y} r={2.5} fill={edge.color} fillOpacity={0.85} />
+                      {/* Editorial hairline rounded orthogonal leader path */}
+                      <path
+                        d={route.d}
+                        fill="none"
+                        stroke={edge.color}
+                        strokeWidth={isActive ? 1.8 : 1.25}
+                        strokeOpacity={isActive ? 0.94 : 0.7}
+                        strokeDasharray={edge.bidirectional ? undefined : '4 3'}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      {/* Flush endpoint dots matching reading canvas annotation leader lines */}
+                      <circle
+                        cx={route.ax}
+                        cy={route.ay}
+                        r={isActive ? 2.8 : 2.5}
+                        className="fill-white dark:fill-slate-900"
+                        stroke={edge.color}
+                        strokeWidth={1.25}
+                        strokeOpacity={isActive ? 1 : 0.9}
+                      />
+                      <circle
+                        cx={route.bx}
+                        cy={route.by}
+                        r={edge.bidirectional ? (isActive ? 2.8 : 2.5) : isActive ? 2.5 : 2.2}
+                        className={edge.bidirectional ? 'fill-white dark:fill-slate-900' : undefined}
+                        fill={edge.bidirectional ? undefined : edge.color}
+                        fillOpacity={edge.bidirectional ? undefined : isActive ? 1 : 0.9}
+                        stroke={edge.bidirectional ? edge.color : undefined}
+                        strokeWidth={edge.bidirectional ? 1.25 : undefined}
+                        strokeOpacity={edge.bidirectional ? (isActive ? 1 : 0.9) : undefined}
+                      />
 
-                      {/* Relation label chip */}
-                      <g transform={`translate(${mx}, ${my})`}>
+                      {/* Relation label chip seated on flat mid-segment */}
+                      <g transform={`translate(${route.lx}, ${route.ly})`}>
                         <rect
                           x={-labelW / 2}
-                          y={-10}
+                          y={-9}
                           width={labelW}
-                          height={20}
-                          rx={6}
+                          height={18}
+                          rx={5}
                           className="fill-white dark:fill-slate-900"
                           stroke={edge.color}
-                          strokeOpacity={isEdgeSelected || isEdgeConnectedToFocus ? 0.9 : 0.42}
-                          strokeWidth={isEdgeSelected ? 1.5 : 1}
+                          strokeOpacity={isActive ? 0.85 : 0.4}
+                          strokeWidth={isActive ? 1.25 : 0.9}
                         />
                         <text
-                          y={3.5}
+                          y={3.3}
                           textAnchor="middle"
-                          fontSize={10.5}
-                          fontWeight={isEdgeSelected || isEdgeConnectedToFocus ? 600 : 500}
+                          fontSize={10}
+                          fontWeight={isActive ? 600 : 500}
                           fill={edge.color}
                           className="select-none pointer-events-none"
                         >
-                          {edge.label.length > 9 ? `${edge.label.slice(0, 8)}…` : edge.label}
+                          {displayLabel}
                         </text>
                       </g>
                     </g>
