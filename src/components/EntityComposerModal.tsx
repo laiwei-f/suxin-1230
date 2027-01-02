@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Hourglass,
   Feather,
+  Link2,
   Loader2,
   MapPin,
   Plus,
@@ -16,11 +17,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ENTITY_ALIAS_RELATION_TYPE,
   ENTITY_CALENDARS,
   formatCalendarLabel,
   formatLifeDate,
+  getEntityAliasNames,
   getPersonStatusNote,
   hasAnyLifeDate,
+  isAliasRelation,
   isEntityAppliedToBook,
   MAX_ENTITY_EXPERIENCES,
   MAX_ENTITY_PLACE_AFFILIATIONS,
@@ -705,6 +709,7 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
   const [showPlaceChanges, setShowPlaceChanges] = useState(false);
   const [showPlaceAffiliations, setShowPlaceAffiliations] = useState(false);
   const [bioPreview, setBioPreview] = useState(false);
+  const [aliasInput, setAliasInput] = useState('');
 
   useEffect(() => {
     if (!draft) return;
@@ -714,10 +719,11 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
       hasAnyLifeDate(draft);
     setShowMoreDetails(hasDates);
     setShowExperiences(draft.experiences.length > 0);
-    setShowRelations(draft.relations.length > 0);
+    setShowRelations(draft.relations.some((r) => !isAliasRelation(r)));
     setShowPlaceChanges(draft.placeChanges.length > 0);
     setShowPlaceAffiliations(draft.placeAffiliations.length > 0);
     setBioPreview(false);
+    setAliasInput('');
     setAiError(null);
   }, [draft?.markId, draft?.mode, draft?.paragraphId, draft?.name]);
 
@@ -798,6 +804,48 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
     [onChange]
   );
 
+  const handleAddAlias = useCallback(
+    (rawValue?: string) => {
+      const value = (rawValue ?? aliasInput).trim();
+      if (!value) return;
+      const lower = value.toLowerCase();
+      onChange((prev) => {
+        if (!prev) return prev;
+        if (prev.name.trim().toLowerCase() === lower) return prev;
+        const alreadyExists = prev.relations.some(
+          (r) => isAliasRelation(r) && r.target.trim().toLowerCase() === lower
+        );
+        if (alreadyExists || prev.relations.length >= MAX_ENTITY_RELATIONS) return prev;
+        return {
+          ...prev,
+          relations: [
+            ...prev.relations,
+            { target: value, type: ENTITY_ALIAS_RELATION_TYPE, note: '' },
+          ],
+        };
+      });
+      setAliasInput('');
+    },
+    [aliasInput, onChange]
+  );
+
+  const handleRemoveAlias = useCallback(
+    (targetName: string) => {
+      const lower = targetName.trim().toLowerCase();
+      onChange((prev) =>
+        prev
+          ? {
+              ...prev,
+              relations: prev.relations.filter(
+                (r) => !(isAliasRelation(r) && r.target.trim().toLowerCase() === lower)
+              ),
+            }
+          : prev
+      );
+    },
+    [onChange]
+  );
+
   const handlePatchPlaceChange = useCallback(
     (index: number, patch: Partial<EntityPlaceChangeItem>) => {
       onChange((prev) => {
@@ -852,7 +900,24 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
   const isPlace = draft.category === 'place';
   const isTerm = draft.category === 'term';
   const isPeriod = draft.category === 'period';
+  const isPerson = !isPlace && !isTerm && !isPeriod;
   const isFiction = draft.domainMode === 'fiction';
+
+  const aliasRelationRows = draft.relations.filter((r) => isAliasRelation(r) && r.target.trim());
+  const aliasPreviewNames = isPerson
+    ? getEntityAliasNames({
+        name: draft.name,
+        courtesyName: draft.courtesyName,
+        relations: draft.relations,
+      })
+    : [];
+  const aliasRelationKeySet = new Set(aliasRelationRows.map((r) => r.target.trim().toLowerCase()));
+  const courtesyOnlyAliases = aliasPreviewNames.filter(
+    (n) => !aliasRelationKeySet.has(n.toLowerCase())
+  );
+  const nonAliasRelationEntries = draft.relations
+    .map((row, idx) => ({ row, idx }))
+    .filter(({ row }) => !isAliasRelation(row));
 
   const birthPreview = formatLifeDate(
     draft.birthYear,
@@ -1471,6 +1536,96 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                 </div>
               </div>
 
+              {/* Linked Character Aliases (same person, different names) */}
+              {isPerson && (
+                <div className="rounded-xl border border-indigo-200/70 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                      <Link2 className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                      <span>关联名称 / 别名（同一人物）</span>
+                    </div>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      高亮与搜索将自动联动
+                    </span>
+                  </div>
+
+                  {(aliasRelationRows.length > 0 || courtesyOnlyAliases.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {aliasRelationRows.map((r) => {
+                        const label = r.target.trim();
+                        return (
+                          <span
+                            key={`alias-${label}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-[11.5px] text-indigo-700 dark:text-indigo-300"
+                          >
+                            <span>{label}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAlias(label)}
+                              className="text-indigo-400 hover:text-rose-500 transition-colors"
+                              title={`移除关联名 ${label}`}
+                              aria-label={`移除关联名 ${label}`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                      {courtesyOnlyAliases.map((label) => (
+                        <span
+                          key={`courtesy-alias-${label}`}
+                          title="来自字号/称号字段，也会自动参与高亮与搜索联动"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100/70 dark:bg-indigo-900/40 border border-dashed border-indigo-300/80 dark:border-indigo-700/80 text-[11.5px] text-indigo-700/90 dark:text-indigo-300/90"
+                        >
+                          <span>{label}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      list="suxin-entity-alias-suggestions"
+                      maxLength={60}
+                      value={aliasInput}
+                      onChange={(e) => setAliasInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          handleAddAlias();
+                        }
+                      }}
+                      placeholder={
+                        isFiction
+                          ? '输入化名、小名、外号或简称，回车添加'
+                          : '输入原名、别称、简称或异译，回车添加'
+                      }
+                      className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        !aliasInput.trim() || draft.relations.length >= MAX_ENTITY_RELATIONS
+                      }
+                      onClick={() => handleAddAlias()}
+                      className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center gap-1 shrink-0 disabled:opacity-40 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>添加</span>
+                    </button>
+                  </div>
+
+                  <datalist id="suxin-entity-alias-suggestions">
+                    {availablePersons
+                      .filter((n) => !aliasRelationKeySet.has(n.toLowerCase()))
+                      .map((n) => (
+                        <option key={n} value={n} />
+                      ))}
+                  </datalist>
+                </div>
+              )}
+
               {/* Collapsible Optional Section: Calendar & Life Dates */}
               {!showMoreDetails ? (
                 <button
@@ -1645,18 +1800,18 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                   type="button"
                   onClick={() => {
                     setShowRelations(true);
-                    if (draft.relations.length === 0) {
+                    if (nonAliasRelationEntries.length === 0) {
                       onChange({
                         ...draft,
-                        relations: [{ target: '', type: '', note: '' }],
+                        relations: [...draft.relations, { target: '', type: '', note: '' }],
                       });
                     }
                   }}
                   className="w-full py-2 px-3 rounded-lg border border-dashed border-slate-200 dark:border-slate-700 hover:border-indigo-300 text-xs text-slate-500 dark:text-slate-400 hover:text-indigo-600 flex items-center justify-between transition-colors"
                 >
                   <span>
-                    {draft.relations.length > 0
-                      ? `人物关系（${draft.relations.length} 条）`
+                    {nonAliasRelationEntries.length > 0
+                      ? `人物关系（${nonAliasRelationEntries.length} 条）`
                       : '添加人物关系（选填）'}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 shrink-0" />
@@ -1669,7 +1824,7 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                       onClick={() => setShowRelations(false)}
                       className="text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 hover:text-indigo-600"
                     >
-                      <span>人物关系（{draft.relations.length}/{MAX_ENTITY_RELATIONS}）</span>
+                      <span>人物关系（{nonAliasRelationEntries.length}）</span>
                       <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
                     </button>
                     <button
@@ -1688,7 +1843,7 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                     </button>
                   </div>
 
-                  {draft.relations.length === 0 ? (
+                  {nonAliasRelationEntries.length === 0 ? (
                     <p className="text-[11px] text-slate-400">点击右上角“添加关系”关联其他人物。</p>
                   ) : (
                     <div className="space-y-1.5">
@@ -1699,7 +1854,7 @@ export const EntityComposerModal: React.FC<EntityComposerModalProps> = ({
                         <span className="col-span-1" />
                       </div>
                       <div className="max-h-[300px] overflow-y-auto space-y-1.5 pr-1">
-                        {draft.relations.map((row, idx) => (
+                        {nonAliasRelationEntries.map(({ row, idx }) => (
                           <RelationRow
                             key={idx}
                             index={idx}

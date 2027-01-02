@@ -1,11 +1,14 @@
-import React, { useDeferredValue, useMemo, useState } from 'react';
-import { ArrowUpRight, BookOpenCheck, Hourglass, MapPin, Search, Sparkles, Tag, User, Users, X } from 'lucide-react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { ArrowUpRight, BookOpenCheck, Hourglass, Link2, MapPin, Search, Sparkles, Tag, User, Users, X } from 'lucide-react';
 import { getAiAnnotationKind } from '../lib/annotationAnchor';
 import { stripMarkdownPreview } from './MarkdownContent';
 import {
   formatCalendarLabel,
   formatLifeDate,
+  getEntityAliasNames,
+  getEntityAllNames,
   getPersonStatusNote,
+  isAliasRelation,
   normalizeDomainMode,
 } from '../lib/entityUtils';
 import {
@@ -17,25 +20,167 @@ import {
   UserEntityMark,
 } from '../types/reader';
 
+type SearchScope = 'all' | 'book' | 'chapter' | 'range';
+
+const MAX_PASSAGE_RESULTS = 40;
+const MAX_NOTE_RESULTS = 20;
+
 /* 1. Global Search Modal */
 export const GlobalSearchModal: React.FC<{
   open: boolean;
   onClose: () => void;
   books: BookData[];
   annotations: AnnotationItem[];
+  currentBookId?: string;
+  currentChapterId?: string;
+  entityMarks?: UserEntityMark[];
   onJumpToParagraph: (
     bookId: string,
     chapterId: string,
     paragraphId: string,
     annotationId?: string
   ) => void;
-}> = ({ open, onClose, books, annotations, onJumpToParagraph }) => {
+}> = ({
+  open,
+  onClose,
+  books,
+  annotations,
+  currentBookId,
+  currentChapterId,
+  entityMarks = [],
+  onJumpToParagraph,
+}) => {
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<SearchScope>('all');
+  const [targetBookId, setTargetBookId] = useState(currentBookId || books[0]?.id || '');
+  const [targetChapterId, setTargetChapterId] = useState(currentChapterId || '');
+  const [rangeStartIdx, setRangeStartIdx] = useState(0);
+  const [rangeEndIdx, setRangeEndIdx] = useState(0);
+  const [includeAliases, setIncludeAliases] = useState(true);
   const deferredQuery = useDeferredValue(query);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const nextBook =
+      books.find((b) => b.id === currentBookId) ||
+      books.find((b) => b.id === targetBookId) ||
+      books[0];
+    if (!nextBook) return;
+    if (nextBook.id !== targetBookId) {
+      setTargetBookId(nextBook.id);
+    }
+    const chIdx = nextBook.chapters.findIndex((c) => c.id === currentChapterId);
+    if (chIdx >= 0) {
+      setTargetChapterId(nextBook.chapters[chIdx].id);
+      if (rangeStartIdx === 0 && rangeEndIdx === 0) {
+        setRangeStartIdx(chIdx);
+        setRangeEndIdx(Math.min(nextBook.chapters.length - 1, chIdx + 9));
+      }
+    } else if (nextBook.chapters[0]) {
+      setTargetChapterId(nextBook.chapters[0].id);
+      if (rangeEndIdx === 0) {
+        setRangeStartIdx(0);
+        setRangeEndIdx(Math.min(nextBook.chapters.length - 1, 9));
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, currentBookId, currentChapterId]);
+
+  const activeBook = useMemo(
+    () => books.find((b) => b.id === targetBookId) || books[0],
+    [books, targetBookId]
+  );
+
+  const safeRange = useMemo(() => {
+    const maxIdx = Math.max(0, (activeBook?.chapters.length || 1) - 1);
+    const s = Math.min(Math.max(0, rangeStartIdx), maxIdx);
+    const e = Math.min(Math.max(0, rangeEndIdx), maxIdx);
+    return { lo: Math.min(s, e), hi: Math.max(s, e) };
+  }, [activeBook?.chapters.length, rangeEndIdx, rangeStartIdx]);
+
+  const scopedBooksAndChapters = useMemo(() => {
+    if (scope === 'all') {
+      return books.map((book) => ({ book, chapters: book.chapters }));
+    }
+    if (!activeBook) return [];
+    if (scope === 'book') {
+      return [{ book: activeBook, chapters: activeBook.chapters }];
+    }
+    if (scope === 'chapter') {
+      const ch =
+        activeBook.chapters.find((c) => c.id === targetChapterId) || activeBook.chapters[0];
+      return ch ? [{ book: activeBook, chapters: [ch] }] : [];
+    }
+    return [
+      {
+        book: activeBook,
+        chapters: activeBook.chapters.slice(safeRange.lo, safeRange.hi + 1),
+      },
+    ];
+  }, [activeBook, books, safeRange.hi, safeRange.lo, scope, targetChapterId]);
+
+  const aliasExpansion = useMemo(() => {
+    const rawQ = deferredQuery.trim();
+    const qLower = rawQ.toLowerCase();
+    if (!qLower || entityMarks.length === 0) return { extraTerms: [] as string[], ownerNames: [] as string[] };
+
+    const allowedBookIds =
+      scope === 'all' ? null : new Set(scopedBooksAndChapters.map((x) => x.book.id));
+    const extras = new Set<string>();
+    const owners = new Set<string>();
+
+    for (const mark of entityMarks) {
+      if (allowedBookIds && !allowedBookIds.has(mark.bookId)) continue;
+      const allNames = getEntityAllNames(mark);
+      if (allNames.length <= 1) continue;
+      const matched = allNames.some((n) => n.toLowerCase() === qLower);
+      if (!matched) continue;
+      owners.add(mark.name.trim());
+      for (const n of allNames) {
+        if (n.toLowerCase() !== qLower) extras.add(n);
+      }
+    }
+
+    return {
+      extraTerms: Array.from(extras),
+      ownerNames: Array.from(owners),
+    };
+  }, [deferredQuery, entityMarks, scope, scopedBooksAndChapters]);
+
+  const activeTerms = useMemo(() => {
+    const base = deferredQuery.trim();
+    if (!base) return [] as { raw: string; lower: string; isAlias: boolean }[];
+    const list = [{ raw: base, lower: base.toLowerCase(), isAlias: false }];
+    if (includeAliases) {
+      for (const alias of aliasExpansion.extraTerms) {
+        list.push({ raw: alias, lower: alias.toLowerCase(), isAlias: true });
+      }
+    }
+    return list;
+  }, [aliasExpansion.extraTerms, deferredQuery, includeAliases]);
+
   const results = useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
-    if (!q) return { passages: [], notes: [] };
+    if (activeTerms.length === 0) {
+      return { passages: [], notes: [], passagesTruncated: false, notesTruncated: false };
+    }
+
+    const allowedChapterSet =
+      scope === 'all'
+        ? null
+        : new Set(
+            scopedBooksAndChapters.flatMap(({ book, chapters }) =>
+              chapters.map((ch) => `${book.id}::${ch.id}`)
+            )
+          );
 
     const passages: {
       bookId: string;
@@ -45,16 +190,27 @@ export const GlobalSearchModal: React.FC<{
       paragraphId: string;
       indexLabel: string;
       excerpt: string;
+      matchedAlias?: string;
     }[] = [];
+    let passagesTruncated = false;
 
-    outer: for (const book of books) {
-      for (const ch of book.chapters) {
+    outer: for (const { book, chapters } of scopedBooksAndChapters) {
+      for (const ch of chapters) {
+        const chTitleLower = ch.chapterTitle.toLowerCase();
         for (const p of ch.paragraphs) {
-          if (
-            p.originalText.toLowerCase().includes(q) ||
-            p.translation.toLowerCase().includes(q) ||
-            ch.chapterTitle.toLowerCase().includes(q)
-          ) {
+          const origLower = p.originalText.toLowerCase();
+          const transLower = p.translation.toLowerCase();
+          const hit = activeTerms.find(
+            (term) =>
+              origLower.includes(term.lower) ||
+              transLower.includes(term.lower) ||
+              chTitleLower.includes(term.lower)
+          );
+          if (hit) {
+            if (passages.length >= MAX_PASSAGE_RESULTS) {
+              passagesTruncated = true;
+              break outer;
+            }
             passages.push({
               bookId: book.id,
               bookTitle: book.title,
@@ -63,29 +219,46 @@ export const GlobalSearchModal: React.FC<{
               paragraphId: p.id,
               indexLabel: p.indexLabel,
               excerpt: p.originalText,
+              matchedAlias: hit.isAlias ? hit.raw : undefined,
             });
-            if (passages.length >= 16) break outer;
           }
         }
       }
     }
 
-    const notes = annotations.filter(
-      (a) =>
-        a.quote.toLowerCase().includes(q) ||
-        a.note.toLowerCase().includes(q) ||
-        a.tags.some((t) => t.toLowerCase().includes(q))
-    );
+    const matchedNotes = annotations.filter((a) => {
+      if (allowedChapterSet && !allowedChapterSet.has(`${a.bookId}::${a.chapterId}`)) {
+        return false;
+      }
+      const quoteLower = a.quote.toLowerCase();
+      const noteLower = a.note.toLowerCase();
+      return activeTerms.some(
+        (term) =>
+          quoteLower.includes(term.lower) ||
+          noteLower.includes(term.lower) ||
+          a.tags.some((t) => t.toLowerCase().includes(term.lower))
+      );
+    });
 
-    return { passages: passages.slice(0, 12), notes: notes.slice(0, 8) };
-  }, [annotations, books, deferredQuery]);
+    return {
+      passages,
+      notes: matchedNotes.slice(0, MAX_NOTE_RESULTS),
+      passagesTruncated,
+      notesTruncated: matchedNotes.length > MAX_NOTE_RESULTS,
+    };
+  }, [activeTerms, annotations, scope, scopedBooksAndChapters]);
 
   if (!open) return null;
+
+  const scopedChapterCount = scopedBooksAndChapters.reduce(
+    (sum, item) => sum + item.chapters.length,
+    0
+  );
 
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-[2px] flex items-start justify-center pt-20 p-4"
+      className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-[2px] flex items-start justify-center pt-14 sm:pt-20 p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -98,7 +271,7 @@ export const GlobalSearchModal: React.FC<{
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索典籍原文、白话译文或个人批注…"
+            placeholder="搜索典籍原文、白话译文或个人批注（支持关联人物别名）…"
             className="flex-1 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
           />
           <button
@@ -110,21 +283,165 @@ export const GlobalSearchModal: React.FC<{
           </button>
         </div>
 
-        <div className="max-h-[60vh] overflow-y-auto p-4 space-y-4">
+        {/* Search Scope Controls */}
+        <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/60 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-200/65 dark:bg-slate-800">
+              {(
+                [
+                  { id: 'all', label: '全部书目' },
+                  { id: 'book', label: '当前图书' },
+                  { id: 'chapter', label: '当前章节' },
+                  { id: 'range', label: '指定章节范围' },
+                ] as { id: SearchScope; label: string }[]
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setScope(item.id);
+                    if (item.id === 'range' && activeBook && activeBook.chapters.length > 0) {
+                      const curIdx = activeBook.chapters.findIndex((c) => c.id === targetChapterId);
+                      if (curIdx >= 0 && rangeStartIdx === 0 && rangeEndIdx === 0) {
+                        setRangeStartIdx(curIdx);
+                        setRangeEndIdx(Math.min(activeBook.chapters.length - 1, curIdx + 9));
+                      }
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    scope === item.id
+                      ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-300 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {scope !== 'all' && (
+              <span className="text-[11px] text-slate-400 font-mono-num tabular-nums">
+                范围：{scopedChapterCount} 章
+              </span>
+            )}
+          </div>
+
+          {scope !== 'all' && activeBook && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={activeBook.id}
+                onChange={(e) => {
+                  const next = books.find((b) => b.id === e.target.value);
+                  if (!next) return;
+                  setTargetBookId(next.id);
+                  setTargetChapterId(next.chapters[0]?.id || '');
+                  setRangeStartIdx(0);
+                  setRangeEndIdx(Math.max(0, Math.min(next.chapters.length - 1, 9)));
+                }}
+                className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500 max-w-[180px] truncate"
+              >
+                {books.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    《{b.title}》
+                  </option>
+                ))}
+              </select>
+
+              {scope === 'chapter' && (
+                <select
+                  value={targetChapterId || activeBook.chapters[0]?.id || ''}
+                  onChange={(e) => setTargetChapterId(e.target.value)}
+                  className="flex-1 min-w-[160px] h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500 truncate"
+                >
+                  {activeBook.chapters.map((ch, idx) => (
+                    <option key={ch.id} value={ch.id}>
+                      {idx + 1}. {ch.chapterTitle}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {scope === 'range' && (
+                <div className="flex-1 min-w-[240px] flex items-center gap-1.5">
+                  <select
+                    value={safeRange.lo}
+                    onChange={(e) => setRangeStartIdx(Number(e.target.value))}
+                    aria-label="起始章节"
+                    className="flex-1 min-w-0 h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500 truncate"
+                  >
+                    {activeBook.chapters.map((ch, idx) => (
+                      <option key={ch.id} value={idx}>
+                        {idx + 1}. {ch.chapterTitle}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-[11px] text-slate-400 shrink-0">至</span>
+                  <select
+                    value={safeRange.hi}
+                    onChange={(e) => setRangeEndIdx(Number(e.target.value))}
+                    aria-label="结束章节"
+                    className="flex-1 min-w-0 h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500 truncate"
+                  >
+                    {activeBook.chapters.map((ch, idx) => (
+                      <option key={ch.id} value={idx}>
+                        {idx + 1}. {ch.chapterTitle}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
+
+          {aliasExpansion.extraTerms.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+              <div className="flex items-center gap-1.5 min-w-0 text-indigo-600 dark:text-indigo-300">
+                <Link2 className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  {includeAliases ? '已同步检索关联名称：' : '检测到关联名称：'}
+                  {aliasExpansion.extraTerms.join('、')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIncludeAliases((v) => !v)}
+                aria-pressed={includeAliases}
+                className={`px-2 py-0.5 rounded-md border text-[10.5px] font-medium shrink-0 transition-colors ${
+                  includeAliases
+                    ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 hover:text-indigo-600'
+                }`}
+              >
+                {includeAliases ? '已含别名' : '仅搜原词'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="max-h-[58vh] overflow-y-auto p-4 space-y-4">
           {!query.trim() ? (
             <div className="py-10 text-center text-xs text-slate-400">
-              输入关键词即可检索全部典籍与个人批注（如：礼、魏斯、君子、垓下）
+              {scope === 'range'
+                ? `输入关键词，将在第 ${safeRange.lo + 1}–${safeRange.hi + 1} 章范围内检索`
+                : scope === 'chapter'
+                  ? '输入关键词，将在当前选中章节内检索'
+                  : scope === 'book'
+                    ? `输入关键词，将在《${activeBook?.title || ''}》全书内检索`
+                    : '输入关键词即可检索全部典籍与个人批注（支持关联人物的别名同步查找）'}
             </div>
           ) : results.passages.length === 0 && results.notes.length === 0 ? (
             <div className="py-10 text-center text-xs text-slate-400">
-              未找到与“{query}”相关的内容
+              在当前查找范围内未找到与“{query}”相关的内容
             </div>
           ) : (
             <>
               {results.passages.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-[11px] font-semibold text-slate-400 px-1">
-                    典籍原文匹配 ({results.passages.length})
+                  <div className="text-[11px] font-semibold text-slate-400 px-1 flex items-center justify-between">
+                    <span>典籍原文匹配 ({results.passages.length}{results.passagesTruncated ? '+' : ''})</span>
+                    {results.passagesTruncated && (
+                      <span className="font-normal">仅显示前 {MAX_PASSAGE_RESULTS} 条，可缩小章节范围</span>
+                    )}
                   </div>
                   {results.passages.map((r) => (
                     <button
@@ -136,11 +453,18 @@ export const GlobalSearchModal: React.FC<{
                       }}
                       className="w-full text-left p-3 rounded-xl border border-slate-200/70 dark:border-slate-800 hover:border-blue-300 dark:hover:border-blue-700 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 transition-colors space-y-1"
                     >
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-blue-600 dark:text-blue-400">
-                          {r.bookTitle} · {r.chapterTitle} ({r.indexLabel})
-                        </span>
-                        <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-blue-600 dark:text-blue-400 truncate">
+                            {r.bookTitle} · {r.chapterTitle} ({r.indexLabel})
+                          </span>
+                          {r.matchedAlias && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-[10px] font-medium text-indigo-600 dark:text-indigo-300 shrink-0">
+                              别名：{r.matchedAlias}
+                            </span>
+                          )}
+                        </div>
+                        <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       </div>
                       <p className="text-xs font-classical text-slate-700 dark:text-slate-300 line-clamp-2">
                         {r.excerpt}
@@ -152,8 +476,11 @@ export const GlobalSearchModal: React.FC<{
 
               {results.notes.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-[11px] font-semibold text-slate-400 px-1">
-                    个人批注匹配 ({results.notes.length})
+                  <div className="text-[11px] font-semibold text-slate-400 px-1 flex items-center justify-between">
+                    <span>个人批注匹配 ({results.notes.length}{results.notesTruncated ? '+' : ''})</span>
+                    {results.notesTruncated && (
+                      <span className="font-normal">仅显示前 {MAX_NOTE_RESULTS} 条</span>
+                    )}
                   </div>
                   {results.notes.map((n) => {
                     const aiKind = getAiAnnotationKind(n);
@@ -350,7 +677,8 @@ export const EntitiesModal: React.FC<{
       chapterId: m.chapterId,
       paragraphId: m.paragraphId,
       expCount: (m.experiences || []).length,
-      relCount: (m.relations || []).length,
+      relCount: (m.relations || []).filter((r) => !isAliasRelation(r)).length,
+      aliasNames: getEntityAliasNames(m),
       chgCount: (m.placeChanges || []).length,
       affParents: (m.placeAffiliations || []).map((a) => a.parent).filter(Boolean),
     })),
@@ -373,6 +701,7 @@ export const EntitiesModal: React.FC<{
         paragraphId: loc?.paragraphId || '',
         expCount: 0,
         relCount: 0,
+        aliasNames: [] as string[],
         chgCount: 0,
         affParents: [] as string[],
       };
@@ -589,6 +918,14 @@ export const EntitiesModal: React.FC<{
                     <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
                       {ent.bio ? stripMarkdownPreview(ent.bio) : '暂无备注'}
                     </p>
+                    {!isPlace && !isTerm && !isPeriod && ent.aliasNames.length > 0 && (
+                      <div className="text-[10.5px] text-indigo-600/85 dark:text-indigo-300/85 flex items-center gap-1 min-w-0">
+                        <Link2 className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">
+                          关联名：{ent.aliasNames.join('、')}
+                        </span>
+                      </div>
+                    )}
                     {!isPlace && !isTerm && !isPeriod && (ent.expCount > 0 || ent.relCount > 0) && (
                       <div className="text-[10.5px] text-indigo-600/85 dark:text-indigo-300/85 tabular-nums flex flex-wrap gap-x-2">
                         {ent.expCount > 0 && <span>经历 {ent.expCount} 条</span>}

@@ -9,6 +9,7 @@ import {
   LogIn,
   LogOut,
   Moon,
+  Network,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -71,7 +72,7 @@ export const TopNav: React.FC<TopNavProps> = ({
     { id: 'reader', label: '典籍精读' },
     { id: 'mindmap', label: '导图回顾' },
     { id: 'entities', label: `人物名物 (${entityCount})` },
-    { id: 'chronicle', label: '纪事本末' },
+    { id: 'chronicle', label: '人物行迹' },
   ];
 
   const fontOptions: { id: FontSizeOption; label: string }[] = [
@@ -449,7 +450,8 @@ export const TopNav: React.FC<TopNavProps> = ({
           { id: 'bookshelf' as ActiveTab, label: '书架', icon: <Library className="w-4 h-4" /> },
           { id: 'reader' as ActiveTab, label: '精读', icon: <BookOpen className="w-4 h-4" /> },
           { id: 'mindmap' as ActiveTab, label: '导图', icon: <GitFork className="w-4 h-4" /> },
-          { id: 'entities' as ActiveTab, label: '人物名物', icon: <Users className="w-4 h-4" /> },
+          { id: 'entities' as ActiveTab, label: '人物', icon: <Users className="w-4 h-4" /> },
+          { id: 'chronicle' as ActiveTab, label: '行迹', icon: <Network className="w-4 h-4" /> },
         ].map((m) => (
           <button
             key={m.id}

@@ -14,6 +14,7 @@ import {
   GitFork,
   Heart,
   Languages,
+  Link2,
   MapPin,
   Maximize2,
   MessageSquarePlus,
@@ -33,12 +34,16 @@ import {
 } from '../lib/annotationAnchor';
 import { MarkdownContent, stripMarkdownPreview } from './MarkdownContent';
 import {
+  entityMatchesName,
   escapeRegExp,
   formatCalendarLabel,
   formatLifeDate,
+  getBookEntityAliasTokens,
+  getEntityAliasNames,
   getEntityInlineDisplayText,
   getPersonStatusNote,
   guessBookDomainMode,
+  isAliasRelation,
   isEntityAppliedToBook,
   normalizeDomainMode,
 } from '../lib/entityUtils';
@@ -692,8 +697,8 @@ function renderTextWithEntitiesAndHighlights(
           ev.stopPropagation();
           onClickEntityMark(m.mark);
         }}
-        title={`${isPlace ? '地点标记' : isTerm ? '专有名词标记' : isPeriod ? '时段标记' : '人物标记'}：${m.mark.name}${m.mark.role ? `（${m.mark.role}）` : ''} — 点击查看或编辑卡片`}
-        className={`inline mx-[1px] px-[2px] py-0 rounded-sm border-b-[1.5px] transition-colors align-baseline cursor-pointer text-slate-900 dark:text-slate-100 ${
+        title={`${isPlace ? '地点标记' : isTerm ? '专有名词标记' : isPeriod ? '时段标记' : '人物标记'}：${m.mark.name}${tokenText !== m.mark.name ? `（文中称：${tokenText}）` : ''}${m.mark.role ? `（${m.mark.role}）` : ''} — 点击查看或编辑卡片`}
+        className={`inline-flex items-baseline mx-[1px] px-[2.5px] py-[1px] leading-[1.48] rounded-sm border-b transition-colors align-baseline cursor-pointer text-slate-900 dark:text-slate-100 ${
           isPlace
             ? 'border-dashed border-orange-400/80 dark:border-orange-400/65 bg-orange-50/35 dark:bg-orange-950/20 hover:border-solid hover:border-orange-500 hover:bg-orange-100/70 dark:hover:bg-orange-900/40'
             : isTerm
@@ -716,13 +721,13 @@ function renderTextWithEntitiesAndHighlights(
         }`}
       >
         {isPlace ? (
-          <MapPin className="inline w-2.5 h-2.5 mr-[1.5px] -translate-y-[1px] text-orange-500/80 dark:text-orange-400/80" />
+          <MapPin className="w-2.5 h-2.5 mr-[1.5px] self-center shrink-0 text-orange-500/80 dark:text-orange-400/80" />
         ) : isTerm ? (
-          <Tag className="inline w-2.5 h-2.5 mr-[1.5px] -translate-y-[1px] text-teal-600/80 dark:text-teal-400/80" />
+          <Tag className="w-2.5 h-2.5 mr-[1.5px] self-center shrink-0 text-teal-600/80 dark:text-teal-400/80" />
         ) : isPeriod ? (
-          <Hourglass className="inline w-2.5 h-2.5 mr-[1.5px] -translate-y-[1px] text-sky-500/85 dark:text-sky-400/85" />
+          <Hourglass className="w-2.5 h-2.5 mr-[1.5px] self-center shrink-0 text-sky-500/85 dark:text-sky-400/85" />
         ) : (
-          <User className="inline w-2.5 h-2.5 mr-[1.5px] -translate-y-[1px] text-indigo-500/75 dark:text-indigo-400/75" />
+          <User className="w-2.5 h-2.5 mr-[1.5px] self-center shrink-0 text-indigo-500/75 dark:text-indigo-400/75" />
         )}
         <span>{tokenText}</span>
         {(() => {
@@ -823,8 +828,26 @@ function applyScrollAnchor(container: HTMLElement, anchor: ScrollAnchor) {
   container.scrollTop = anchor.top;
 }
 
+function isWholeParagraphAnnotation(
+  quote: string | undefined,
+  paragraphText: string | undefined
+): boolean {
+  const q = (quote || '').trim();
+  const rawP = paragraphText || '';
+  const p = rawP.trim();
+  if (!q) return true;
+  if (!p) return false;
+  if (q === p) return true;
+  if (rawP.length >= 60 && q === rawP.slice(0, 60).trim()) return true;
+  if (p.length >= 60 && q === p.slice(0, 60).trim()) return true;
+  if (rawP.length >= 120 && q === rawP.slice(0, 120).trim()) return true;
+  if (p.length >= 120 && q === p.slice(0, 120).trim()) return true;
+  return false;
+}
+
 interface LeaderLineCoords {
   x1: number;
+  anchorY?: number;
   railY: number;
   channelX: number;
   isSideBySide: boolean;
@@ -832,6 +855,9 @@ interface LeaderLineCoords {
   y2: number;
   color: HighlightColor;
   strokeHex?: string;
+  barTop?: number;
+  barBottom?: number;
+  isParagraphScope?: boolean;
 }
 
 function buildOrthogonalLeaderPath(
@@ -840,7 +866,8 @@ function buildOrthogonalLeaderPath(
   channelX: number,
   x2: number,
   y2: number,
-  isSideBySide: boolean
+  isSideBySide: boolean,
+  anchorY?: number
 ): string {
   if (!isSideBySide) {
     // Stacked mobile view: short crisp vertical elbow into the card top edge
@@ -849,28 +876,49 @@ function buildOrthogonalLeaderPath(
     return `M ${x1} ${railY} L ${x1} ${midY} L ${x2} ${midY} L ${x2} ${y2}`;
   }
 
+  // Optional crisp vertical drop stem from the highlight bottom edge down into the clear inter-line lane
+  let prefix = `M ${x1} ${railY}`;
+  let startX = x1;
+  if (anchorY !== undefined && Math.abs(railY - anchorY) >= 2) {
+    const stemDir = railY > anchorY ? 1 : -1;
+    const stemR = Math.max(
+      0,
+      Math.min(
+        4,
+        Math.floor(Math.abs(railY - anchorY)),
+        Math.max(0, Math.floor((x2 - x1) / 3))
+      )
+    );
+    if (stemR >= 2) {
+      prefix = `M ${x1} ${anchorY} L ${x1} ${railY - stemDir * stemR} Q ${x1} ${railY} ${x1 + stemR} ${railY}`;
+      startX = x1 + stemR;
+    } else {
+      prefix = `M ${x1} ${anchorY} L ${x1} ${railY}`;
+    }
+  }
+
   const dy = y2 - railY;
   if (Math.abs(dy) <= 2) {
-    // Perfectly straight horizontal rule along the empty inter-line gap
-    return `M ${x1} ${railY} L ${x2} ${railY}`;
+    // Straight horizontal rail along the empty inter-line gap
+    return `${prefix} L ${x2} ${railY}`;
   }
 
   const dir = dy > 0 ? 1 : -1;
-  const cx = Math.round(Math.max(x1 + 4, Math.min(x2 - 4, channelX)));
+  const cx = Math.round(Math.max(startX + 4, Math.min(x2 - 4, channelX)));
   const maxR = Math.min(
     10,
     Math.abs(dy) / 2,
-    Math.max(0, cx - x1),
+    Math.max(0, cx - startX),
     Math.max(0, x2 - cx)
   );
   const r = Math.max(0, Math.round(maxR));
 
   if (r < 2) {
-    return `M ${x1} ${railY} L ${cx} ${railY} L ${cx} ${y2} L ${x2} ${y2}`;
+    return `${prefix} L ${cx} ${railY} L ${cx} ${y2} L ${x2} ${y2}`;
   }
 
   return [
-    `M ${x1} ${railY}`,
+    prefix,
     `L ${cx - r} ${railY}`,
     `Q ${cx} ${railY} ${cx} ${railY + dir * r}`,
     `L ${cx} ${y2 - dir * r}`,
@@ -1634,15 +1682,26 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
     return map;
   }, [entityMarks, book.id, chapter.id]);
 
-  // Pre-compile a single longest-first RegExp for all book-wide entity cards in this book
+  // Pre-compile a single longest-first RegExp for all book-wide entity cards (primary names first, then linked aliases >= 2 chars)
   const bookWideEntityMatcher = useMemo<BookWideEntityMatcher | null>(() => {
     const tokenMap = new Map<string, UserEntityMark>();
-    for (const mark of entityMarks) {
-      if (mark.bookId !== book.id) continue;
-      if (!isEntityAppliedToBook(mark)) continue;
+    const bookWideMarks = entityMarks.filter(
+      (mark) => mark.bookId === book.id && isEntityAppliedToBook(mark)
+    );
+    // Pass 1: primary names take priority
+    for (const mark of bookWideMarks) {
       const token = mark.name.trim();
       if (!token || tokenMap.has(token)) continue;
       tokenMap.set(token, mark);
+    }
+    // Pass 2: linked aliases (>= 2 chars to avoid accidental single-char matches)
+    for (const mark of bookWideMarks) {
+      const aliases = getBookEntityAliasTokens(mark);
+      for (const alias of aliases) {
+        if (!tokenMap.has(alias)) {
+          tokenMap.set(alias, mark);
+        }
+      }
     }
     if (tokenMap.size === 0) return null;
     const tokens = Array.from(tokenMap.keys()).sort((a, b) => b.length - a.length);
@@ -1763,9 +1822,14 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
         return;
       }
 
-      const markEls = Array.from(
-        wrapper.querySelectorAll(`[data-ann-marks~="${focusedAnnId}"]`)
-      ) as HTMLElement[];
+      const para = chapter.paragraphs.find((item) => item.id === ann.paragraphId);
+      const isWholePara = isWholeParagraphAnnotation(ann.quote, para?.originalText);
+
+      const markEls = isWholePara
+        ? []
+        : (Array.from(
+            wrapper.querySelectorAll(`[data-ann-marks~="${focusedAnnId}"]`)
+          ) as HTMLElement[]);
       const paraSourceEl = wrapper.querySelector(
         `[data-para-source="${ann.paragraphId}"]`
       ) as HTMLElement | null;
@@ -1792,6 +1856,46 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
             : x2 - 20
       );
 
+      const setBracketLine = (topPx: number, bottomPx: number) => {
+        const barTop = Math.round(topPx - wRect.top);
+        const barBottom = Math.round(bottomPx - wRect.top);
+        const dividerX =
+          sideRect && sideRect.width > 10 && isSideBySide
+            ? Math.round(sideRect.left - wRect.left) + 0.5
+            : channelX;
+        const pad = Math.min(8, Math.max(0, Math.floor((barBottom - barTop) / 3)));
+        const anchorY =
+          barBottom - barTop <= 12
+            ? Math.round((barTop + barBottom) / 2)
+            : Math.round(Math.max(barTop + pad, Math.min(barBottom - pad, y2)));
+
+        setLeaderLine({
+          x1: isSideBySide
+            ? dividerX
+            : Math.round((paraRect ? paraRect.left + paraRect.width / 2 : wRect.left + wRect.width / 2) - wRect.left),
+          railY: isSideBySide
+            ? anchorY
+            : Math.round((paraRect ? paraRect.bottom : bottomPx) + 2 - wRect.top),
+          channelX: isSideBySide ? dividerX : channelX,
+          isSideBySide,
+          x2,
+          y2: isSideBySide ? y2 : Math.round(cardRect.top - wRect.top),
+          color: ann.color,
+          strokeHex: getAnnotationVisualStyle(ann).stroke,
+          barTop: isSideBySide ? barTop : undefined,
+          barBottom: isSideBySide ? barBottom : undefined,
+          isParagraphScope: true,
+        });
+      };
+
+      // Whole-paragraph annotations anchor cleanly on the faint vertical divider line as a vertical bracket bar
+      if (isWholePara && paraRect) {
+        const proseEl = paraSourceEl?.querySelector('p') || paraSourceEl;
+        const proseRect = proseEl ? proseEl.getBoundingClientRect() : paraRect;
+        setBracketLine(proseRect.top, proseRect.bottom);
+        return;
+      }
+
       const allRects: DOMRect[] = [];
       for (const el of markEls) {
         const rects = Array.from(el.getClientRects()).filter(
@@ -1801,18 +1905,90 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
       }
 
       if (allRects.length > 0) {
-        // Anchor cleanly at bottom-right edge of the highlight frame so adjacent text stays unobstructed
         const firstRect = allRects[0];
-        const railY = Math.round(firstRect.bottom + 2 - wRect.top);
         const x1 = Math.round(firstRect.right - 2 - wRect.left);
 
+        if (isSideBySide) {
+          // Keep the intuitive leader line starting from the quoted phrase,
+          // but route its horizontal rail cleanly BELOW all entity chips/marks on the same line
+          const proseEl = paraSourceEl?.querySelector('p') || paraSourceEl;
+          const proseRect = proseEl ? proseEl.getBoundingClientRect() : paraRect;
+          let lineObstacleBottom = firstRect.bottom;
+          let hasFollowingLine = false;
+          let nextLineTop = Infinity;
+
+          if (proseEl) {
+            const inlineItems = proseEl.querySelectorAll('button, mark');
+            for (const item of Array.from(inlineItems)) {
+              const rects = Array.from(item.getClientRects()).filter(
+                (r) => r.width > 0.5 && r.height > 0.5
+              );
+              for (const r of rects) {
+                const sameLine = r.top < firstRect.bottom + 2 && r.bottom > firstRect.top - 2;
+                if (sameLine && r.right > firstRect.right - 2) {
+                  if (r.bottom > lineObstacleBottom) lineObstacleBottom = r.bottom;
+                }
+                if (r.top >= firstRect.bottom + 2 && r.top < firstRect.bottom + 46) {
+                  hasFollowingLine = true;
+                  if (r.top < nextLineTop) nextLineTop = r.top;
+                }
+              }
+            }
+          }
+
+          const cs = proseEl ? window.getComputedStyle(proseEl) : null;
+          const parsedLineHeight = cs ? parseFloat(cs.lineHeight) : NaN;
+          const parsedFontSize = cs ? parseFloat(cs.fontSize) : NaN;
+          const lineH = Number.isFinite(parsedLineHeight)
+            ? parsedLineHeight
+            : Number.isFinite(parsedFontSize)
+              ? parsedFontSize * 1.9
+              : 32;
+          const isLikelyMultiLine = proseRect
+            ? proseRect.bottom - firstRect.bottom > lineH * 0.45
+            : false;
+          const estimatedNextTop =
+            nextLineTop !== Infinity
+              ? nextLineTop
+              : hasFollowingLine || isLikelyMultiLine
+                ? firstRect.top + lineH + 2
+                : Infinity;
+
+          const desiredClearY = lineObstacleBottom + 4;
+          const railYViewport =
+            estimatedNextTop !== Infinity && estimatedNextTop > lineObstacleBottom
+              ? Math.max(
+                  lineObstacleBottom + 2.5,
+                  Math.min(desiredClearY, (lineObstacleBottom + estimatedNextTop) / 2)
+                )
+              : desiredClearY;
+
+          const anchorY = Math.round(firstRect.bottom - wRect.top);
+          const railY = Math.round(railYViewport - wRect.top);
+
+          setLeaderLine({
+            x1,
+            anchorY,
+            railY,
+            channelX,
+            isSideBySide: true,
+            x2,
+            y2,
+            color: ann.color,
+            strokeHex: getAnnotationVisualStyle(ann).stroke,
+          });
+          return;
+        }
+
+        // Stacked mobile view: short crisp vertical drop from the highlight bottom to the card top edge
+        const railY = Math.round(firstRect.bottom + 2 - wRect.top);
         setLeaderLine({
           x1,
           railY,
           channelX,
-          isSideBySide,
+          isSideBySide: false,
           x2,
-          y2: isSideBySide ? y2 : Math.round(cardRect.top - wRect.top),
+          y2: Math.round(cardRect.top - wRect.top),
           color: ann.color,
           strokeHex: getAnnotationVisualStyle(ann).stroke,
         });
@@ -1820,17 +1996,9 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
       }
 
       if (paraRect) {
-        const fallbackY = Math.round(paraRect.top + Math.min(24, paraRect.height / 2) - wRect.top);
-        setLeaderLine({
-          x1: Math.round(paraRect.right - wRect.left - 8),
-          railY: isSideBySide ? fallbackY : Math.round(paraRect.bottom + 2 - wRect.top),
-          channelX,
-          isSideBySide,
-          x2,
-          y2: isSideBySide ? y2 : Math.round(cardRect.top - wRect.top),
-          color: ann.color,
-          strokeHex: getAnnotationVisualStyle(ann).stroke,
-        });
+        const proseEl = paraSourceEl?.querySelector('p') || paraSourceEl;
+        const proseRect = proseEl ? proseEl.getBoundingClientRect() : paraRect;
+        setBracketLine(proseRect.top, proseRect.bottom);
         return;
       }
 
@@ -2065,7 +2233,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               e.stopPropagation();
               if (entity) setViewedEntity({ source: 'builtin', entity });
             }}
-            className={`inline mx-[1px] px-[2px] py-0 rounded-sm border-b transition-colors align-baseline cursor-pointer text-slate-900 dark:text-slate-100 ${
+            className={`inline-flex items-baseline mx-[1px] px-[2.5px] py-[1px] leading-[1.48] rounded-sm border-b transition-colors align-baseline cursor-pointer text-slate-900 dark:text-slate-100 ${
               isTracedBuiltin
                 ? isPlaceBuiltin
                   ? 'border-orange-500 ring-2 ring-offset-1 ring-orange-500 bg-orange-100/90 dark:bg-orange-900/65 dark:ring-offset-slate-900 rounded'
@@ -2103,7 +2271,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               e.stopPropagation();
               setExpandedComments((prev) => ({ ...prev, [key]: !isOpen }));
             }}
-            className={`inline mx-0.5 px-1.5 py-0.5 rounded-lg text-[13px] font-sans transition-colors ${
+            className={`inline-flex items-baseline mx-0.5 px-1 py-[1px] leading-[1.35] rounded-md text-[12px] font-sans align-baseline transition-colors cursor-pointer ${
               isOpen
                 ? 'bg-blue-100/80 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300'
                 : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40'
@@ -2276,6 +2444,7 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               {(() => {
                 const {
                   x1,
+                  anchorY,
                   railY,
                   channelX,
                   isSideBySide,
@@ -2283,19 +2452,49 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                   y2,
                   color,
                   strokeHex: customStroke,
+                  barTop,
+                  barBottom,
+                  isParagraphScope,
                 } = leaderLine;
                 const strokeHex = customStroke || COLOR_STYLES[color]?.stroke || '#2563EB';
-                const d = buildOrthogonalLeaderPath(
-                  x1,
-                  railY,
-                  channelX,
-                  x2,
-                  y2,
-                  isSideBySide
-                );
+                const startDotY = anchorY ?? railY;
+                const d =
+                  isParagraphScope && isSideBySide && Math.abs(y2 - railY) > 2
+                    ? buildOrthogonalLeaderPath(
+                        x1,
+                        railY,
+                        Math.round((x1 + x2) / 2),
+                        x2,
+                        y2,
+                        true
+                      )
+                    : buildOrthogonalLeaderPath(
+                        x1,
+                        railY,
+                        channelX,
+                        x2,
+                        y2,
+                        isSideBySide,
+                        isParagraphScope ? undefined : anchorY
+                      );
 
                 return (
                   <g>
+                    {isParagraphScope &&
+                      isSideBySide &&
+                      barTop !== undefined &&
+                      barBottom !== undefined && (
+                        <line
+                          x1={x1}
+                          y1={barTop}
+                          x2={x1}
+                          y2={barBottom}
+                          stroke={strokeHex}
+                          strokeOpacity={0.85}
+                          strokeWidth={2.5}
+                          strokeLinecap="round"
+                        />
+                      )}
                     <path
                       d={d}
                       fill="none"
@@ -2307,13 +2506,21 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                     />
                     <circle
                       cx={x1}
-                      cy={railY}
-                      r={2.5}
-                      fill={prefs.paperTheme === 'paper' ? '#FAF6EE' : undefined}
+                      cy={startDotY}
+                      r={isParagraphScope && isSideBySide ? 2 : 2.5}
+                      fill={
+                        isParagraphScope && isSideBySide
+                          ? strokeHex
+                          : prefs.paperTheme === 'paper'
+                            ? '#FAF6EE'
+                            : undefined
+                      }
                       className={
-                        prefs.paperTheme === 'paper'
+                        isParagraphScope && isSideBySide
                           ? ''
-                          : 'fill-white dark:fill-slate-900'
+                          : prefs.paperTheme === 'paper'
+                            ? ''
+                            : 'fill-white dark:fill-slate-900'
                       }
                       stroke={strokeHex}
                       strokeWidth={1.25}
@@ -2777,12 +2984,14 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
             const bookmark = bookmarksByPara[p.id];
             const isStarred = Boolean(bookmark?.isStarred);
             const customTags = bookmark?.customTags || [];
-            const highlights = paraAnnotations.map((a) => ({
-              id: a.id,
-              quote: a.quote,
-              color: a.color,
-              isAi: Boolean(getAiAnnotationKind(a)),
-            }));
+            const highlights = paraAnnotations
+              .filter((a) => !isWholeParagraphAnnotation(a.quote, p.originalText))
+              .map((a) => ({
+                id: a.id,
+                quote: a.quote,
+                color: a.color,
+                isAi: Boolean(getAiAnnotationKind(a)),
+              }));
 
             const inlineCommentIds = (p.segments || [])
               .filter((s) => s.type === 'comment' && s.commentId)
@@ -3479,7 +3688,12 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
               : '';
 
             const experiences = liveUserMark?.experiences || [];
-            const relations = liveUserMark?.relations || [];
+            const allRelations = liveUserMark?.relations || [];
+            const aliasNames =
+              !isPlace && !isTerm && !isPeriod && liveUserMark
+                ? getEntityAliasNames(liveUserMark)
+                : [];
+            const relations = allRelations.filter((r) => !isAliasRelation(r));
             const placeChanges = liveUserMark?.placeChanges || [];
             const placeAffiliations = liveUserMark?.placeAffiliations || [];
             const hasStructuredSection =
@@ -3494,7 +3708,12 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                   (m) => m.bookId === book.id && m.name.trim() === t && m.category === preferredCat
                 ) ||
                 entityMarks.find((m) => m.bookId === book.id && m.name.trim() === t) ||
-                entityMarks.find((m) => m.name.trim() === t);
+                entityMarks.find(
+                  (m) => m.bookId === book.id && m.category === preferredCat && entityMatchesName(m, t)
+                ) ||
+                entityMarks.find((m) => m.bookId === book.id && entityMatchesName(m, t)) ||
+                entityMarks.find((m) => m.name.trim() === t) ||
+                entityMarks.find((m) => entityMatchesName(m, t));
               if (userMatch) return { source: 'user' as const, mark: userMatch };
               const builtinMatch = Object.values(book.entities).find((e) => e.name.trim() === t);
               if (builtinMatch) return { source: 'builtin' as const, entity: builtinMatch };
@@ -3591,6 +3810,22 @@ export const ReadingCanvas: React.FC<ReadingCanvasProps> = ({
                         >
                           {role}
                         </p>
+                      )}
+                      {aliasNames.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                          <span className="inline-flex items-center gap-0.5 text-[10.5px] text-slate-400 dark:text-slate-500">
+                            <Link2 className="w-3 h-3" />
+                            关联名：
+                          </span>
+                          {aliasNames.map((alias) => (
+                            <span
+                              key={alias}
+                              className="px-1.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[10.5px] font-medium"
+                            >
+                              {alias}
+                            </span>
+                          ))}
+                        </div>
                       )}
                     </div>
                   </div>

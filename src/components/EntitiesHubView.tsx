@@ -7,6 +7,7 @@ import {
   Download,
   Edit3,
   GitFork,
+  Link2,
   MapPin,
   RotateCcw,
   Search,
@@ -20,8 +21,10 @@ import {
   extractLifeSortYears,
   formatCalendarLabel,
   formatLifeDate,
+  getEntityAliasNames,
   getPersonStatusNote,
   hasAnyLifeDate,
+  isAliasRelation,
   isEntityAppliedToBook,
   normalizeCalendar,
   normalizeDomainMode,
@@ -611,7 +614,11 @@ export const EntitiesHubView: React.FC<EntitiesHubViewProps> = ({
         new Set(
           allRecords
             .filter((r) => r.category === 'person')
-            .flatMap((r) => (r.relations || []).map((rel) => rel.type.trim()))
+            .flatMap((r) =>
+              (r.relations || [])
+                .filter((rel) => !isAliasRelation(rel))
+                .map((rel) => rel.type.trim())
+            )
         )
       ).filter(Boolean),
     [allRecords]
@@ -919,6 +926,11 @@ export const EntitiesHubView: React.FC<EntitiesHubViewProps> = ({
 
             const statusNote =
               item.category === 'person' ? getPersonStatusNote(item) : item.subLabel;
+            const aliasNames = item.category === 'person' ? getEntityAliasNames(item) : [];
+            const nonAliasRelations =
+              item.category === 'person'
+                ? item.relations.filter((r) => !isAliasRelation(r))
+                : item.relations;
 
             const metaSegments = [
               isPlace ? '地点' : isTerm ? '专有名词' : isPeriod ? '时段' : '人物',
@@ -1026,6 +1038,14 @@ export const EntitiesHubView: React.FC<EntitiesHubViewProps> = ({
                     </div>
                   ) : null}
 
+                  {/* Linked Aliases */}
+                  {aliasNames.length > 0 && (
+                    <div className="flex items-center gap-1 text-[10.5px] text-indigo-600/90 dark:text-indigo-300/90 min-w-0">
+                      <Link2 className="w-3 h-3 shrink-0 opacity-80" />
+                      <span className="truncate">关联名：{aliasNames.join('、')}</span>
+                    </div>
+                  )}
+
                   {/* Compact Bio */}
                   <p className="text-[12px] text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-2">
                     {item.bio ? stripMarkdownPreview(item.bio) : '暂无备注'}
@@ -1033,18 +1053,18 @@ export const EntitiesHubView: React.FC<EntitiesHubViewProps> = ({
 
                   {/* Structured Summary Line */}
                   {item.category === 'person' &&
-                    (item.experiences.length > 0 || item.relations.length > 0) && (
+                    (item.experiences.length > 0 || nonAliasRelations.length > 0) && (
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-indigo-600/85 dark:text-indigo-300/85 tabular-nums">
                         {item.experiences.length > 0 && (
                           <span>经历 {item.experiences.length} 条</span>
                         )}
-                        {item.relations.length > 0 && (
+                        {nonAliasRelations.length > 0 && (
                           <span className="truncate">
-                            关系：{item.relations
+                            关系：{nonAliasRelations
                               .slice(0, 2)
                               .map((r) => (r.type ? `${r.target}(${r.type})` : r.target))
                               .join('、')}
-                            {item.relations.length > 2 ? ` 等${item.relations.length}人` : ''}
+                            {nonAliasRelations.length > 2 ? ` 等${nonAliasRelations.length}人` : ''}
                           </span>
                         )}
                       </div>

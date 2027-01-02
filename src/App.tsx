@@ -12,7 +12,7 @@ import {
   ScholarsModal,
 } from './components/ReaderModals';
 import { ReadingCanvas } from './components/ReadingCanvas';
-import { ChronicleView } from './components/SecondaryViews';
+import { CharacterGraphBoard } from './components/CharacterGraphBoard';
 import { TocSidebar } from './components/TocSidebar';
 import { TopNav } from './components/TopNav';
 import { useReaderStore } from './hooks/useReaderStore';
@@ -763,6 +763,27 @@ function ReaderWorkspace() {
             onJumpToParagraph={handleJumpToParagraph}
           />
         </main>
+      ) : activeTab === 'chronicle' ? (
+        <main className="flex-1 min-h-0 overflow-hidden pb-16 md:pb-0">
+          <CharacterGraphBoard
+            books={store.allBooks}
+            entityMarks={store.entityMarks}
+            selectedBookId={mindMapBookId || currentBook?.id || currentBookId}
+            onChangeBookId={handleChangeMindMapBookId}
+            onSaveEntityMark={async (input) => {
+              if (input.id) {
+                const { id, bookId: _b, chapterId: _c, paragraphId: _p, ...patch } = input;
+                await store.updateEntityMark(id, patch);
+              } else {
+                const { id: _id, ...createInput } = input;
+                await store.addEntityMark(createInput);
+              }
+            }}
+            onJumpToParagraph={(bId, cId, pId, entityTarget) =>
+              handleJumpToParagraph(bId, cId, pId, undefined, entityTarget)
+            }
+          />
+        </main>
       ) : (
         <main className="flex-1 overflow-y-auto pb-20 md:pb-8">
           {activeTab === 'bookshelf' && (
@@ -779,12 +800,6 @@ function ReaderWorkspace() {
               onFindRecoverableBookData={store.findRecoverableBookData}
               desktopDataDir={store.desktopDataDir}
               onClearCache={store.clearReaderCache}
-            />
-          )}
-          {activeTab === 'chronicle' && (
-            <ChronicleView
-              books={store.allBooks}
-              onJumpToParagraph={handleJumpToParagraph}
             />
           )}
           {activeTab === 'entities' && (
@@ -808,6 +823,9 @@ function ReaderWorkspace() {
         onClose={() => setSearchOpen(false)}
         books={store.allBooks}
         annotations={store.annotations}
+        currentBookId={currentBook?.id}
+        currentChapterId={currentChapter?.id}
+        entityMarks={store.entityMarks}
         onJumpToParagraph={handleJumpToParagraph}
       />
 

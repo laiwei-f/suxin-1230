@@ -471,3 +471,95 @@ export function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export const ENTITY_ALIAS_RELATION_TYPE = '别名';
+
+export const ENTITY_ALIAS_RELATION_TYPES = new Set([
+  '别名',
+  '又名',
+  '曾用名',
+  '别称',
+  '简称',
+  '化名',
+  '化身',
+  '同人',
+]);
+
+export function isAliasRelation(rel?: Pick<EntityRelationItem, 'type'> | null): boolean {
+  return Boolean(rel && ENTITY_ALIAS_RELATION_TYPES.has((rel.type || '').trim()));
+}
+
+function parseCourtesyAliases(raw?: string): string[] {
+  const s = (raw || '').trim();
+  if (!s) return [];
+  const parts = s.split(/[、，,；;|/／\n]+/);
+  const out: string[] = [];
+  for (const part of parts) {
+    let token = part
+      .trim()
+      .replace(/^(?:别名|又称|亦称|原名|曾用名|外号|绰号|称号|小名|化名|别称|简称)[:：\s]*/, '')
+      .trim();
+    if (!token) continue;
+    // Strip leading 字/号 only when the remainder is at least 2 characters (e.g. 字君实 -> 君实)
+    const ziHaoMatch = token.match(/^[字号](.{2,})$/);
+    if (ziHaoMatch) {
+      token = ziHaoMatch[1].trim();
+    }
+    if (token) out.push(token);
+  }
+  return out;
+}
+
+/**
+ * Returns all unique linked alias names for an entity mark (excluding its primary `name`).
+ * Reads both structured alias rows inside `relations` (type = 别名/又名/曾用名/...) and parsed `courtesyName`.
+ */
+export function getEntityAliasNames(
+  mark: Pick<UserEntityMark, 'name' | 'courtesyName' | 'relations'>
+): string[] {
+  const primary = (mark.name || '').trim();
+  const seen = new Set<string>(primary ? [primary] : []);
+  const out: string[] = [];
+
+  for (const rel of mark.relations || []) {
+    if (!isAliasRelation(rel)) continue;
+    const t = (rel.target || '').trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+
+  for (const alias of parseCourtesyAliases(mark.courtesyName)) {
+    if (seen.has(alias)) continue;
+    seen.add(alias);
+    out.push(alias);
+  }
+
+  return out;
+}
+
+export function getEntityAllNames(
+  mark: Pick<UserEntityMark, 'name' | 'courtesyName' | 'relations'>
+): string[] {
+  const primary = (mark.name || '').trim();
+  const aliases = getEntityAliasNames(mark);
+  return primary ? [primary, ...aliases] : aliases;
+}
+
+/**
+ * Returns tokens used for book-wide inline auto-highlighting.
+ * Aliases shorter than 2 characters are skipped to avoid false-positive highlights on common single chars.
+ */
+export function getBookEntityAliasTokens(
+  mark: Pick<UserEntityMark, 'name' | 'courtesyName' | 'relations'>
+): string[] {
+  return getEntityAliasNames(mark).filter((alias) => alias.length >= 2);
+}
+
+export function entityMatchesName(
+  mark: Pick<UserEntityMark, 'name' | 'courtesyName' | 'relations'>,
+  targetName: string
+): boolean {
+  const norm = targetName.trim().toLowerCase();
+  if (!norm) return false;
+  return getEntityAllNames(mark).some((n) => n.trim().toLowerCase() === norm);
+}
