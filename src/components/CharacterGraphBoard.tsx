@@ -17,6 +17,7 @@ import {
   Network,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -31,12 +32,16 @@ import {
   createSnapshotId,
   formatSnapshotTime,
   getLayoutModeLabel,
+  GraphEdgeRouteOverride,
+  GraphEdgeRouteShape,
   GraphLayoutMode,
   GraphLayoutSnapshot,
   GraphLayoutState,
+  GraphNodeSide,
   hydrateBookGraphLayoutStoreFromDesktop,
   loadBookGraphLayoutStore,
   roundPositions,
+  sanitizeEdgeOverrides,
   saveBookGraphLayoutStore,
 } from '../lib/characterGraphLayouts';
 import {
@@ -486,7 +491,130 @@ function computeRadialLayout(
   return pos;
 }
 
-type NodeSide = 'left' | 'right' | 'top' | 'bottom';
+/**
+ * Places newly visible nodes (e.g. isolated cards when toggling "独立人物" on)
+ * neatly around the outer perimeter of an already-saved cluster without moving
+ * any existing positioned node.
+ */
+function placeMissingNodesAroundExisting(
+  existing: Record<string, { x: number; y: number }>,
+  visibleNodes: GraphNode[],
+  missingNodes: GraphNode[],
+  nodeW: number,
+  nodeH: number
+): Record<string, { x: number; y: number }> {
+  const next: Record<string, { x: number; y: number }> = { ...existing };
+  if (missingNodes.length === 0) return next;
+
+  const anchorPts = visibleNodes
+    .map((n) => existing[n.id])
+    .filter((p): p is { x: number; y: number } => Boolean(p));
+  const fallbackPts = anchorPts.length > 0 ? anchorPts : Object.values(existing);
+
+  if (fallbackPts.length === 0) {
+    let idx = 0;
+    const cols = Math.max(2, Math.ceil(Math.sqrt(missingNodes.length)));
+    const cellW = nodeW + 48;
+    const cellH = nodeH + 44;
+    for (const n of missingNodes) {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      next[n.id] = {
+        x: Math.round((col - (cols - 1) / 2) * cellW),
+        y: Math.round((row - (Math.ceil(missingNodes.length / cols) - 1) / 2) * cellH),
+      };
+      idx += 1;
+    }
+    return next;
+  }
+
+  const minX = Math.min(...fallbackPts.map((p) => p.x)) - nodeW / 2;
+  const maxX = Math.max(...fallbackPts.map((p) => p.x)) + nodeW / 2;
+  const minY = Math.min(...fallbackPts.map((p) => p.y)) - nodeH / 2;
+  const maxY = Math.max(...fallbackPts.map((p) => p.y)) + nodeH / 2;
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const halfSpanX = Math.max(nodeW, (maxX - minX) / 2);
+  const halfSpanY = Math.max(nodeH, (maxY - minY) / 2);
+
+  const gapX = 48;
+  const gapY = 44;
+  const cellW = nodeW + gapX;
+  const cellH = nodeH + gapY;
+  const pad = 84;
+
+  const sortedMissing = [...missingNodes].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  const occupiedBoxes: RectBox[] = Object.values(existing).map((p) => ({
+    x1: p.x - nodeW / 2 - 12,
+    y1: p.y - nodeH / 2 - 12,
+    x2: p.x + nodeW / 2 + 12,
+    y2: p.y + nodeH / 2 + 12,
+  }));
+
+  // Build candidate slots expanding smoothly in rectangular rings around the saved cluster
+  const slots: { x: number; y: number }[] = [];
+  let ring = 0;
+  while (slots.length < sortedMissing.length + 24 && ring < 12) {
+    const leftX = Math.round(cx - halfSpanX - pad - nodeW / 2 - ring * cellW);
+    const rightX = Math.round(cx + halfSpanX + pad + nodeW / 2 + ring * cellW);
+    const topY = Math.round(cy - halfSpanY - pad - nodeH / 2 - ring * cellH);
+    const bottomY = Math.round(cy + halfSpanY + pad + nodeH / 2 + ring * cellH);
+
+    const cols = Math.max(2, Math.floor((rightX - leftX) / cellW) + 1);
+    const rows = Math.max(1, Math.floor((bottomY - topY) / cellH) - 1);
+
+    const ringCandidates: { x: number; y: number }[] = [];
+    for (let c = 0; c < cols; c++) {
+      const tx = Math.round(cx + (c - (cols - 1) / 2) * cellW);
+      ringCandidates.push({ x: tx, y: topY });
+    }
+    for (let r = 0; r < rows; r++) {
+      const ty = Math.round(cy + (r - (rows - 1) / 2) * cellH);
+      ringCandidates.push({ x: rightX, y: ty });
+      ringCandidates.push({ x: leftX, y: ty });
+    }
+    for (let c = 0; c < cols; c++) {
+      const tx = Math.round(cx + (c - (cols - 1) / 2) * cellW);
+      ringCandidates.push({ x: tx, y: bottomY });
+    }
+
+    for (const pt of ringCandidates) {
+      const box: RectBox = {
+        x1: pt.x - nodeW / 2 - 8,
+        y1: pt.y - nodeH / 2 - 8,
+        x2: pt.x + nodeW / 2 + 8,
+        y2: pt.y + nodeH / 2 + 8,
+      };
+      if (occupiedBoxes.some((b) => rectsOverlap(box, b))) continue;
+      occupiedBoxes.push(box);
+      slots.push(pt);
+    }
+    ring += 1;
+  }
+
+  sortedMissing.forEach((n, idx) => {
+    const slot = slots[idx] || {
+      x: Math.round(cx + (idx % 6) * cellW),
+      y: Math.round(maxY + pad + nodeH / 2 + Math.floor(idx / 6) * cellH),
+    };
+    next[n.id] = slot;
+  });
+
+  return next;
+}
+
+type NodeSide = GraphNodeSide;
+
+interface EdgeDragHandle {
+  segIdx: number;
+  x: number;
+  y: number;
+  axis: 'x' | 'y';
+  shape: GraphEdgeRouteShape;
+  sideA: NodeSide;
+  sideB: NodeSide;
+  isPrimary: boolean;
+}
 
 interface EdgeRoute {
   ax: number;
@@ -495,6 +623,15 @@ interface EdgeRoute {
   by: number;
   lx: number;
   ly: number;
+  shape: GraphEdgeRouteShape;
+  sideA: NodeSide;
+  sideB: NodeSide;
+  startOffset: number;
+  endOffset: number;
+  railCoord?: number;
+  points: { x: number; y: number }[];
+  isCustom: boolean;
+  handles: EdgeDragHandle[];
   sourceLabelPos?: { x: number; y: number };
   targetLabelPos?: { x: number; y: number };
   d: string;
@@ -706,41 +843,587 @@ function getPortPoint(pos: { x: number; y: number }, side: NodeSide, offset: num
   return { x: Math.round(pos.x + offset), y: Math.round(pos.y + h / 2) };
 }
 
+function buildRoundedPolylinePath(
+  rawPoints: { x: number; y: number }[],
+  maxRadius = 10
+): string {
+  if (rawPoints.length === 0) return '';
+  // 1. Deduplicate consecutive identical points
+  const pts: { x: number; y: number }[] = [];
+  for (const p of rawPoints) {
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 0.5) {
+      pts.push({ x: Math.round(p.x), y: Math.round(p.y) });
+    }
+  }
+  if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+  // 2. Drop collinear middle points
+  const clean: { x: number; y: number }[] = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = clean[clean.length - 1];
+    const b = pts[i];
+    const c = pts[i + 1];
+    const sameX = Math.abs(a.x - b.x) < 1 && Math.abs(b.x - c.x) < 1;
+    const sameY = Math.abs(a.y - b.y) < 1 && Math.abs(b.y - c.y) < 1;
+    if (!sameX && !sameY) clean.push(b);
+  }
+  clean.push(pts[pts.length - 1]);
+  if (clean.length === 2) {
+    return `M ${clean[0].x} ${clean[0].y} L ${clean[1].x} ${clean[1].y}`;
+  }
+
+  const parts: string[] = [`M ${clean[0].x} ${clean[0].y}`];
+  for (let i = 1; i < clean.length - 1; i++) {
+    const prev = clean[i - 1];
+    const curr = clean[i];
+    const next = clean[i + 1];
+    const dx1 = curr.x - prev.x;
+    const dy1 = curr.y - prev.y;
+    const dx2 = next.x - curr.x;
+    const dy2 = next.y - curr.y;
+    const len1 = Math.hypot(dx1, dy1);
+    const len2 = Math.hypot(dx2, dy2);
+    const r = Math.max(0, Math.min(maxRadius, len1 / 2, len2 / 2));
+    if (r < 2) {
+      parts.push(`L ${curr.x} ${curr.y}`);
+    } else {
+      const ix = Math.round(curr.x - (dx1 / len1) * r);
+      const iy = Math.round(curr.y - (dy1 / len1) * r);
+      const ox = Math.round(curr.x + (dx2 / len2) * r);
+      const oy = Math.round(curr.y + (dy2 / len2) * r);
+      parts.push(`L ${ix} ${iy} Q ${curr.x} ${curr.y} ${ox} ${oy}`);
+    }
+  }
+  const last = clean[clean.length - 1];
+  parts.push(`L ${last.x} ${last.y}`);
+  return parts.join(' ');
+}
+
 function buildSegmentsForShape(
   ax: number,
   ay: number,
   bx: number,
   by: number,
-  shape: RouteShape
+  shape: RouteShape,
+  railCoord?: number
 ): { d: string; segs: OrthoSeg[]; lx: number; ly: number } {
-  if (shape === 'LHV') return buildLCornerPath(ax, ay, bx, by, true);
-  if (shape === 'LVH') return buildLCornerPath(ax, ay, bx, by, false);
+  if (shape === 'LHV' && railCoord === undefined) return buildLCornerPath(ax, ay, bx, by, true);
+  if (shape === 'LVH' && railCoord === undefined) return buildLCornerPath(ax, ay, bx, by, false);
 
-  const horizontalFirst = shape === 'HZ';
-  const { d, lx, ly } = buildRoundedElbowPath(ax, ay, bx, by, horizontalFirst, 0);
-  let segs: OrthoSeg[];
+  const horizontalFirst = shape === 'HZ' || shape === 'LHV';
   if (horizontalFirst) {
-    if (Math.abs(by - ay) <= 2) {
-      segs = [{ x1: ax, y1: ay, x2: bx, y2: ay }];
-    } else {
-      const cx = Math.round((ax + bx) / 2);
-      segs = [
-        { x1: ax, y1: ay, x2: cx, y2: ay },
-        { x1: cx, y1: ay, x2: cx, y2: by },
-        { x1: cx, y1: by, x2: bx, y2: by },
-      ];
+    if (Math.abs(by - ay) <= 2 && railCoord === undefined) {
+      const segs: OrthoSeg[] = [{ x1: ax, y1: ay, x2: bx, y2: ay }];
+      return {
+        d: `M ${ax} ${ay} L ${bx} ${ay}`,
+        segs,
+        lx: Math.round((ax + bx) / 2),
+        ly: ay,
+      };
     }
-  } else if (Math.abs(bx - ax) <= 2) {
-    segs = [{ x1: ax, y1: ay, x2: ax, y2: by }];
-  } else {
-    const cy = Math.round((ay + by) / 2);
-    segs = [
-      { x1: ax, y1: ay, x2: ax, y2: cy },
-      { x1: ax, y1: cy, x2: bx, y2: cy },
-      { x1: bx, y1: cy, x2: bx, y2: by },
+    const cx = Math.round(railCoord !== undefined ? railCoord : (ax + bx) / 2);
+    const pts = [
+      { x: ax, y: ay },
+      { x: cx, y: ay },
+      { x: cx, y: by },
+      { x: bx, y: by },
     ];
+    const segs: OrthoSeg[] = [
+      { x1: ax, y1: ay, x2: cx, y2: ay },
+      { x1: cx, y1: ay, x2: cx, y2: by },
+      { x1: cx, y1: by, x2: bx, y2: by },
+    ].filter((s) => Math.hypot(s.x2 - s.x1, s.y2 - s.y1) > 1);
+    if (segs.length === 0) segs.push({ x1: ax, y1: ay, x2: bx, y2: by });
+    return {
+      d: buildRoundedPolylinePath(pts, 10),
+      segs,
+      lx: cx,
+      ly: Math.round((ay + by) / 2),
+    };
   }
-  return { d, segs, lx, ly };
+
+  if (Math.abs(bx - ax) <= 2 && railCoord === undefined) {
+    const segs: OrthoSeg[] = [{ x1: ax, y1: ay, x2: ax, y2: by }];
+    return {
+      d: `M ${ax} ${ay} L ${ax} ${by}`,
+      segs,
+      lx: ax,
+      ly: Math.round((ay + by) / 2),
+    };
+  }
+  const cy = Math.round(railCoord !== undefined ? railCoord : (ay + by) / 2);
+  const pts = [
+    { x: ax, y: ay },
+    { x: ax, y: cy },
+    { x: bx, y: cy },
+    { x: bx, y: by },
+  ];
+  const segs: OrthoSeg[] = [
+    { x1: ax, y1: ay, x2: ax, y2: cy },
+    { x1: ax, y1: cy, x2: bx, y2: cy },
+    { x1: bx, y1: cy, x2: bx, y2: by },
+  ].filter((s) => Math.hypot(s.x2 - s.x1, s.y2 - s.y1) > 1);
+  if (segs.length === 0) segs.push({ x1: ax, y1: ay, x2: bx, y2: by });
+  return {
+    d: buildRoundedPolylinePath(pts, 10),
+    segs,
+    lx: Math.round((ax + bx) / 2),
+    ly: cy,
+  };
+}
+
+function snapWorldPointToCardSide(
+  wx: number,
+  wy: number,
+  pos: { x: number; y: number },
+  w: number,
+  h: number
+): { side: NodeSide; offset: number } {
+  const dx = wx - pos.x;
+  const dy = wy - pos.y;
+  const nx = Math.abs(dx) / (w / 2);
+  const ny = Math.abs(dy) / (h / 2);
+  if (nx >= ny) {
+    const side: NodeSide = dx >= 0 ? 'right' : 'left';
+    const maxOff = Math.max(8, Math.round(h / 2 - 10));
+    const offset = Math.round(Math.max(-maxOff, Math.min(maxOff, dy)));
+    return { side, offset };
+  }
+  const side: NodeSide = dy >= 0 ? 'bottom' : 'top';
+  const maxOff = Math.max(12, Math.round(w / 2 - 16));
+  const offset = Math.round(Math.max(-maxOff, Math.min(maxOff, dx)));
+  return { side, offset };
+}
+
+function pointsToSegments(pts: { x: number; y: number }[]): OrthoSeg[] {
+  const segs: OrthoSeg[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (Math.hypot(b.x - a.x, b.y - a.y) > 0.5) {
+      segs.push({ x1: Math.round(a.x), y1: Math.round(a.y), x2: Math.round(b.x), y2: Math.round(b.y) });
+    }
+  }
+  return segs;
+}
+
+function cleanOrthogonalPoints(raw: { x: number; y: number }[]): { x: number; y: number }[] {
+  const dedup: { x: number; y: number }[] = [];
+  for (const p of raw) {
+    const prev = dedup[dedup.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 0.5) {
+      dedup.push({ x: Math.round(p.x), y: Math.round(p.y) });
+    }
+  }
+  if (dedup.length <= 2) return dedup;
+  const out: { x: number; y: number }[] = [dedup[0]];
+  for (let i = 1; i < dedup.length - 1; i++) {
+    const a = out[out.length - 1];
+    const b = dedup[i];
+    const c = dedup[i + 1];
+    const sameX = Math.abs(a.x - b.x) < 1 && Math.abs(b.x - c.x) < 1;
+    const sameY = Math.abs(a.y - b.y) < 1 && Math.abs(b.y - c.y) < 1;
+    if (!sameX && !sameY) out.push(b);
+  }
+  out.push(dedup[dedup.length - 1]);
+  return out;
+}
+
+function segsToPoints(segs: OrthoSeg[], ax: number, ay: number, bx: number, by: number): { x: number; y: number }[] {
+  if (segs.length === 0) return [{ x: ax, y: ay }, { x: bx, y: by }];
+  const pts: { x: number; y: number }[] = [{ x: Math.round(segs[0].x1), y: Math.round(segs[0].y1) }];
+  for (const s of segs) {
+    pts.push({ x: Math.round(s.x2), y: Math.round(s.y2) });
+  }
+  return cleanOrthogonalPoints(pts);
+}
+
+/** Keeps an edge's interior orthogonal bend points locked at 90° when either card moves. */
+function syncWaypointsWithAnchors(
+  waypoints: { x: number; y: number }[],
+  sideA: NodeSide,
+  pA: { x: number; y: number },
+  sideB: NodeSide,
+  pB: { x: number; y: number }
+): { x: number; y: number }[] {
+  if (waypoints.length === 0) return [pA, pB];
+  const next = waypoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+  const firstHorz = sideA === 'left' || sideA === 'right';
+  const lastHorz = sideB === 'left' || sideB === 'right';
+
+  if (next.length === 1) {
+    if (firstHorz && !lastHorz) {
+      next[0] = { x: pB.x, y: pA.y };
+    } else if (!firstHorz && lastHorz) {
+      next[0] = { x: pA.x, y: pB.y };
+    }
+    return cleanOrthogonalPoints([pA, ...next, pB]);
+  }
+
+  if (firstHorz) {
+    next[0].y = pA.y;
+  } else {
+    next[0].x = pA.x;
+  }
+
+  const lastIdx = next.length - 1;
+  if (lastHorz) {
+    next[lastIdx].y = pB.y;
+  } else {
+    next[lastIdx].x = pB.x;
+  }
+
+  return cleanOrthogonalPoints([pA, ...next, pB]);
+}
+
+/**
+ * Dynamically adapts a card's attachment side and offset when an adjacent orthogonal rail
+ * moves past or directly over the card body (preventing lines from passing through the card).
+ */
+function adaptPortForAdjacentRail(
+  neighborPt: { x: number; y: number },
+  nodePos: { x: number; y: number },
+  w: number,
+  h: number,
+  dragAxis: 'x' | 'y'
+): { side: NodeSide; offset: number } {
+  const left = nodePos.x - w / 2;
+  const right = nodePos.x + w / 2;
+  const top = nodePos.y - h / 2;
+  const bottom = nodePos.y + h / 2;
+  const maxOffX = Math.max(12, Math.round(w / 2 - 16));
+  const maxOffY = Math.max(8, Math.round(h / 2 - 10));
+
+  if (dragAxis === 'x') {
+    if (neighborPt.x >= right - 4) {
+      return {
+        side: 'right',
+        offset: Math.round(Math.max(-maxOffY, Math.min(maxOffY, neighborPt.y - nodePos.y))),
+      };
+    }
+    if (neighborPt.x <= left + 4) {
+      return {
+        side: 'left',
+        offset: Math.round(Math.max(-maxOffY, Math.min(maxOffY, neighborPt.y - nodePos.y))),
+      };
+    }
+    return {
+      side: neighborPt.y < nodePos.y ? 'top' : 'bottom',
+      offset: Math.round(Math.max(-maxOffX, Math.min(maxOffX, neighborPt.x - nodePos.x))),
+    };
+  }
+
+  if (neighborPt.y >= bottom - 4) {
+    return {
+      side: 'bottom',
+      offset: Math.round(Math.max(-maxOffX, Math.min(maxOffX, neighborPt.x - nodePos.x))),
+    };
+  }
+  if (neighborPt.y <= top + 4) {
+    return {
+      side: 'top',
+      offset: Math.round(Math.max(-maxOffX, Math.min(maxOffX, neighborPt.x - nodePos.x))),
+    };
+  }
+  return {
+    side: neighborPt.x < nodePos.x ? 'left' : 'right',
+    offset: Math.round(Math.max(-maxOffY, Math.min(maxOffY, neighborPt.y - nodePos.y))),
+  };
+}
+
+/**
+ * Computes the updated orthogonal route when dragging ANY segment (first, middle, or last)
+ * from an immutable drag-start polyline snapshot, dynamically adapting card ports so the
+ * leader line never tunnels through a card.
+ */
+function dragOrthogonalSegment(params: {
+  origPts: { x: number; y: number }[];
+  origSegIdx: number;
+  dragAxis: 'x' | 'y';
+  newCoord: number;
+  posA: { x: number; y: number };
+  posB: { x: number; y: number };
+  origSideA: NodeSide;
+  origSideB: NodeSide;
+  origStartOffset: number;
+  origEndOffset: number;
+  w: number;
+  h: number;
+}): {
+  sideA: NodeSide;
+  sideB: NodeSide;
+  startOffset: number;
+  endOffset: number;
+  waypoints: { x: number; y: number }[];
+} {
+  const {
+    origPts,
+    origSegIdx,
+    dragAxis,
+    newCoord,
+    posA,
+    posB,
+    origSideA,
+    origSideB,
+    origStartOffset,
+    origEndOffset,
+    w,
+    h,
+  } = params;
+
+  const coord = Math.round(newCoord);
+  let sideA = origSideA;
+  let sideB = origSideB;
+  let startOffset = origStartOffset;
+  let endOffset = origEndOffset;
+
+  const maxOffX = Math.max(12, Math.round(w / 2 - 16));
+  const maxOffY = Math.max(8, Math.round(h / 2 - 10));
+  const clampX = (v: number) => Math.round(Math.max(-maxOffX, Math.min(maxOffX, v)));
+  const clampY = (v: number) => Math.round(Math.max(-maxOffY, Math.min(maxOffY, v)));
+
+  let pts = origPts.map((p) => ({ x: p.x, y: p.y }));
+  let segIdx = origSegIdx;
+
+  // Single straight segment: expand cleanly into a 3-segment detour rail
+  if (pts.length === 2) {
+    const p0 = pts[0];
+    const p1 = pts[1];
+    if (dragAxis === 'x') {
+      pts = [p0, { x: coord, y: p0.y }, { x: coord, y: p1.y }, p1];
+    } else {
+      pts = [p0, { x: p0.x, y: coord }, { x: p1.x, y: coord }, p1];
+    }
+    segIdx = 1;
+    // Dynamically adapt both ends if the bowed rail crosses either card
+    const adjA = adaptPortForAdjacentRail(pts[1], posA, w, h, dragAxis);
+    const adjB = adaptPortForAdjacentRail(pts[2], posB, w, h, dragAxis);
+    sideA = adjA.side;
+    startOffset = adjA.offset;
+    sideB = adjB.side;
+    endOffset = adjB.offset;
+    const pA = getPortPoint(posA, sideA, startOffset, w, h);
+    const pB = getPortPoint(posB, sideB, endOffset, w, h);
+    if (dragAxis === 'x') {
+      pts[0] = pA;
+      pts[1] = { x: coord, y: pA.y };
+      pts[2] = { x: coord, y: pB.y };
+      pts[3] = pB;
+    } else {
+      pts[0] = pA;
+      pts[1] = { x: pA.x, y: coord };
+      pts[2] = { x: pB.x, y: coord };
+      pts[3] = pB;
+    }
+    const clean = cleanOrthogonalPoints(pts);
+    return { sideA, sideB, startOffset, endOffset, waypoints: clean.slice(1, -1) };
+  }
+
+  const lastSeg = pts.length - 2;
+
+  if (segIdx > 0 && segIdx < lastSeg) {
+    // Interior segment: shift both corners on dragAxis
+    if (dragAxis === 'x') {
+      pts[segIdx].x = coord;
+      pts[segIdx + 1].x = coord;
+    } else {
+      pts[segIdx].y = coord;
+      pts[segIdx + 1].y = coord;
+    }
+    // Dynamically adapt start port if dragging the rail next to card A
+    if (segIdx === 1) {
+      const adapted = adaptPortForAdjacentRail(pts[1], posA, w, h, dragAxis);
+      sideA = adapted.side;
+      startOffset = adapted.offset;
+      const pA = getPortPoint(posA, sideA, startOffset, w, h);
+      pts[0] = pA;
+      if (dragAxis === 'x') {
+        pts[1].y = pA.y;
+      } else {
+        pts[1].x = pA.x;
+      }
+      // If the rail lands directly over card A (top/bottom for x-drag, left/right for y-drag),
+      // keep the corner flush at the card port.
+      if (dragAxis === 'x' && (sideA === 'top' || sideA === 'bottom')) {
+        pts[1].x = pA.x;
+      } else if (dragAxis === 'y' && (sideA === 'left' || sideA === 'right')) {
+        pts[1].y = pA.y;
+      }
+    }
+    // Dynamically adapt end port if dragging the rail next to card B
+    if (segIdx === lastSeg - 1) {
+      const adapted = adaptPortForAdjacentRail(pts[lastSeg], posB, w, h, dragAxis);
+      sideB = adapted.side;
+      endOffset = adapted.offset;
+      const pB = getPortPoint(posB, sideB, endOffset, w, h);
+      pts[pts.length - 1] = pB;
+      if (dragAxis === 'x') {
+        pts[lastSeg].y = pB.y;
+      } else {
+        pts[lastSeg].x = pB.x;
+      }
+      if (dragAxis === 'x' && (sideB === 'top' || sideB === 'bottom')) {
+        pts[lastSeg].x = pB.x;
+      } else if (dragAxis === 'y' && (sideB === 'left' || sideB === 'right')) {
+        pts[lastSeg].y = pB.y;
+      }
+    }
+  } else if (segIdx === 0) {
+    // First segment attached directly to card A: slide port smoothly along card edge,
+    // or insert a crisp elbow off the adjacent side when pulled beyond the card span!
+    if (dragAxis === 'y') {
+      const top = posA.y - h / 2;
+      const bottom = posA.y + h / 2;
+      pts[1].y = coord;
+      if (coord >= top + 10 && coord <= bottom - 10) {
+        sideA = pts[1].x >= posA.x ? 'right' : 'left';
+        startOffset = clampY(coord - posA.y);
+        pts[0] = getPortPoint(posA, sideA, startOffset, w, h);
+        pts[1].y = pts[0].y;
+      } else {
+        sideA = coord < top + 10 ? 'top' : 'bottom';
+        startOffset = clampX(pts[1].x - posA.x);
+        const pA = getPortPoint(posA, sideA, startOffset, w, h);
+        pts = [pA, { x: pA.x, y: coord }, ...pts.slice(1)];
+      }
+    } else {
+      const left = posA.x - w / 2;
+      const right = posA.x + w / 2;
+      pts[1].x = coord;
+      if (coord >= left + 16 && coord <= right - 16) {
+        sideA = pts[1].y >= posA.y ? 'bottom' : 'top';
+        startOffset = clampX(coord - posA.x);
+        pts[0] = getPortPoint(posA, sideA, startOffset, w, h);
+        pts[1].x = pts[0].x;
+      } else {
+        sideA = coord < left + 16 ? 'left' : 'right';
+        startOffset = clampY(pts[1].y - posA.y);
+        const pA = getPortPoint(posA, sideA, startOffset, w, h);
+        pts = [pA, { x: coord, y: pA.y }, ...pts.slice(1)];
+      }
+    }
+    // If this was a 2-segment L-corner, dragging seg 0 may also touch card B's corner
+    if (origPts.length === 3) {
+      const last = pts.length - 1;
+      const adaptedB = adaptPortForAdjacentRail(pts[last - 1], posB, w, h, dragAxis);
+      if (
+        (dragAxis === 'y' && (adaptedB.side === 'top' || adaptedB.side === 'bottom')) ||
+        (dragAxis === 'x' && (adaptedB.side === 'left' || adaptedB.side === 'right'))
+      ) {
+        // Only adapt B when the dragged leg actually crosses past card B's body
+        const crossedB =
+          dragAxis === 'y'
+            ? (origSideB === 'top' && coord > posB.y + h / 2 - 4) ||
+              (origSideB === 'bottom' && coord < posB.y - h / 2 + 4)
+            : (origSideB === 'left' && coord > posB.x + w / 2 - 4) ||
+              (origSideB === 'right' && coord < posB.x - w / 2 + 4);
+        if (crossedB) {
+          sideB = adaptedB.side;
+          endOffset = adaptedB.offset;
+          const pB = getPortPoint(posB, sideB, endOffset, w, h);
+          pts[last] = pB;
+          if (dragAxis === 'y') pts[last - 1].x = pB.x;
+          else pts[last - 1].y = pB.y;
+        }
+      }
+    }
+  } else if (segIdx === lastSeg) {
+    // Last segment attached directly to card B
+    const n = pts.length;
+    if (dragAxis === 'y') {
+      const top = posB.y - h / 2;
+      const bottom = posB.y + h / 2;
+      pts[n - 2].y = coord;
+      if (coord >= top + 10 && coord <= bottom - 10) {
+        sideB = pts[n - 2].x >= posB.x ? 'right' : 'left';
+        endOffset = clampY(coord - posB.y);
+        pts[n - 1] = getPortPoint(posB, sideB, endOffset, w, h);
+        pts[n - 2].y = pts[n - 1].y;
+      } else {
+        sideB = coord < top + 10 ? 'top' : 'bottom';
+        endOffset = clampX(pts[n - 2].x - posB.x);
+        const pB = getPortPoint(posB, sideB, endOffset, w, h);
+        pts = [...pts.slice(0, n - 1), { x: pB.x, y: coord }, pB];
+      }
+    } else {
+      const left = posB.x - w / 2;
+      const right = posB.x + w / 2;
+      pts[n - 2].x = coord;
+      if (coord >= left + 16 && coord <= right - 16) {
+        sideB = pts[n - 2].y >= posB.y ? 'bottom' : 'top';
+        endOffset = clampX(coord - posB.x);
+        pts[n - 1] = getPortPoint(posB, sideB, endOffset, w, h);
+        pts[n - 2].x = pts[n - 1].x;
+      } else {
+        sideB = coord < left + 16 ? 'left' : 'right';
+        endOffset = clampY(pts[n - 2].y - posB.y);
+        const pB = getPortPoint(posB, sideB, endOffset, w, h);
+        pts = [...pts.slice(0, n - 1), { x: coord, y: pB.y }, pB];
+      }
+    }
+  }
+
+  const clean = cleanOrthogonalPoints(pts);
+  return {
+    sideA,
+    sideB,
+    startOffset,
+    endOffset,
+    waypoints: clean.slice(1, -1),
+  };
+}
+
+/** Emits a draggable handle on EVERY orthogonal segment long enough to grab cleanly. */
+function buildHandlesForEdge(
+  segs: OrthoSeg[],
+  shape: GraphEdgeRouteShape,
+  sideA: NodeSide,
+  sideB: NodeSide,
+  avoidBox?: RectBox
+): EdgeDragHandle[] {
+  const handles: EdgeDragHandle[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    const isEndSeg = i === 0 || i === segs.length - 1;
+    // Always show handles on interior segments >= 20px, and end segments >= 26px
+    if (segs.length > 1 && len < (isEndSeg ? 26 : 20)) continue;
+
+    const isVert = Math.abs(s.x2 - s.x1) < Math.abs(s.y2 - s.y1);
+    let hx = Math.round((s.x1 + s.x2) / 2);
+    let hy = Math.round((s.y1 + s.y2) / 2);
+
+    // If this segment carries a center label pill at the midpoint, nudge handle along the same
+    // segment so both the pill text and the drag handle remain crisp and clickable.
+    if (avoidBox && len >= 96) {
+      const hBox: RectBox = { x1: hx - 12, y1: hy - 12, x2: hx + 12, y2: hy + 12 };
+      if (rectsOverlap(hBox, avoidBox)) {
+        const altPts = [0.28, 0.72, 0.18, 0.82];
+        for (const t of altPts) {
+          const cx = Math.round(s.x1 + (s.x2 - s.x1) * t);
+          const cy = Math.round(s.y1 + (s.y2 - s.y1) * t);
+          const cBox: RectBox = { x1: cx - 12, y1: cy - 12, x2: cx + 12, y2: cy + 12 };
+          if (!rectsOverlap(cBox, avoidBox)) {
+            hx = cx;
+            hy = cy;
+            break;
+          }
+        }
+      }
+    }
+
+    handles.push({
+      segIdx: i,
+      x: hx,
+      y: hy,
+      axis: isVert ? 'x' : 'y',
+      shape: isVert ? 'HZ' : 'VZ',
+      sideA,
+      sideB,
+      isPrimary: i > 0 && i < segs.length - 1,
+    });
+  }
+  return handles;
 }
 
 /** Pick the least crowded label spot along the edge's longest flat orthogonal segment. */
@@ -893,7 +1576,8 @@ function computeOrthogonalEdgeRoutes(
   edges: GraphEdge[],
   positions: Record<string, { x: number; y: number }>,
   w: number,
-  h: number
+  h: number,
+  edgeOverrides: Record<string, GraphEdgeRouteOverride> = {}
 ): Map<string, EdgeRoute> {
   const routes = new Map<string, EdgeRoute>();
   const nodeBoxMap = new Map<string, RectBox>();
@@ -907,10 +1591,14 @@ function computeOrthogonalEdgeRoutes(
   }
   const allNodeBoxes = Array.from(nodeBoxMap.values());
 
-  // Shortest edges first so nearby pairs get clean direct lines
+  // Process manually overridden edges first so auto-routed edges dodge user-adjusted rails,
+  // then shortest edges first so nearby pairs keep crisp direct lines.
   const sortedEdges = [...edges]
     .filter((e) => positions[e.sourceId] && positions[e.targetId])
     .sort((e1, e2) => {
+      const ov1 = edgeOverrides[e1.id] ? 0 : 1;
+      const ov2 = edgeOverrides[e2.id] ? 0 : 1;
+      if (ov1 !== ov2) return ov1 - ov2;
       const d1 = Math.hypot(
         positions[e1.targetId].x - positions[e1.sourceId].x,
         positions[e1.targetId].y - positions[e1.sourceId].y
@@ -924,7 +1612,10 @@ function computeOrthogonalEdgeRoutes(
 
   const sideUsage = new Map<string, number>();
   const routedSegs: OrthoSeg[] = [];
-  const chosenShapes = new Map<string, { shape: RouteShape; sideA: NodeSide; sideB: NodeSide }>();
+  const chosenShapes = new Map<
+    string,
+    { shape: RouteShape; sideA: NodeSide; sideB: NodeSide; railCoord?: number; isCustom: boolean }
+  >();
 
   const bumpSide = (nodeId: string, side: NodeSide) => {
     const key = `${nodeId}:${side}`;
@@ -938,6 +1629,29 @@ function computeOrthogonalEdgeRoutes(
     const dy = pb.y - pa.y;
     const boxA = nodeBoxMap.get(edge.sourceId)!;
     const boxB = nodeBoxMap.get(edge.targetId)!;
+    const ov = edgeOverrides[edge.id];
+
+    if (ov && (ov.waypoints?.length || ov.shape || ov.sideA || ov.sideB || ov.railCoord !== undefined)) {
+      const fallbackShape: RouteShape = Math.abs(dx) >= Math.abs(dy) * 0.8 ? 'HZ' : 'VZ';
+      const shape: RouteShape = ov.shape || fallbackShape;
+      const defaults = getSidePairForShape(dx, dy, shape);
+      const sideA: NodeSide = ov.sideA || defaults.sideA;
+      const sideB: NodeSide = ov.sideB || defaults.sideB;
+      const p1 = getPortPoint(pa, sideA, ov.startOffset || 0, w, h);
+      const p2 = getPortPoint(pb, sideB, ov.endOffset || 0, w, h);
+      let segs: OrthoSeg[];
+      if (ov.waypoints && ov.waypoints.length > 0) {
+        const pts = syncWaypointsWithAnchors(ov.waypoints, sideA, p1, sideB, p2);
+        segs = pointsToSegments(pts);
+      } else {
+        segs = buildSegmentsForShape(p1.x, p1.y, p2.x, p2.y, shape, ov.railCoord).segs;
+      }
+      chosenShapes.set(edge.id, { shape, sideA, sideB, railCoord: ov.railCoord, isCustom: true });
+      bumpSide(edge.sourceId, sideA);
+      bumpSide(edge.targetId, sideB);
+      routedSegs.push(...segs);
+      continue;
+    }
 
     const shapes: RouteShape[] = ['HZ', 'VZ'];
     if (Math.abs(dx) >= w * 0.52 && Math.abs(dy) >= h * 0.9) {
@@ -982,7 +1696,7 @@ function computeOrthogonalEdgeRoutes(
     }
 
     const { sideA, sideB } = getSidePairForShape(dx, dy, bestShape);
-    chosenShapes.set(edge.id, { shape: bestShape, sideA, sideB });
+    chosenShapes.set(edge.id, { shape: bestShape, sideA, sideB, isCustom: Boolean(ov) });
     bumpSide(edge.sourceId, sideA);
     bumpSide(edge.targetId, sideB);
     routedSegs.push(...bestSegs);
@@ -1020,7 +1734,10 @@ function computeOrthogonalEdgeRoutes(
     );
   }
 
-  const finalAnchors = new Map<string, { ax?: number; ay?: number; bx?: number; by?: number }>();
+  const finalAnchors = new Map<
+    string,
+    { ax?: number; ay?: number; bx?: number; by?: number; startOffset: number; endOffset: number }
+  >();
   for (const [key, list] of sideBuckets.entries()) {
     const sep = key.lastIndexOf(':');
     const nodeId = key.slice(0, sep);
@@ -1033,15 +1750,24 @@ function computeOrthogonalEdgeRoutes(
     const isVertSide = side === 'left' || side === 'right';
     const maxSpan = isVertSide ? Math.min(18, (k - 1) * 9) : Math.min(54, (k - 1) * 20);
     list.forEach((slot, idx) => {
-      const offset = k <= 1 ? 0 : -maxSpan + (2 * maxSpan * idx) / (k - 1);
+      const ov = edgeOverrides[slot.edgeId];
+      const explicitOffset = slot.isSource ? ov?.startOffset : ov?.endOffset;
+      const offset =
+        explicitOffset !== undefined
+          ? explicitOffset
+          : k <= 1
+            ? 0
+            : -maxSpan + (2 * maxSpan * idx) / (k - 1);
       const pt = getPortPoint(pos, side, offset, w, h);
-      const rec = finalAnchors.get(slot.edgeId) || {};
+      const rec = finalAnchors.get(slot.edgeId) || { startOffset: 0, endOffset: 0 };
       if (slot.isSource) {
         rec.ax = pt.x;
         rec.ay = pt.y;
+        rec.startOffset = Math.round(offset);
       } else {
         rec.bx = pt.x;
         rec.by = pt.y;
+        rec.endOffset = Math.round(offset);
       }
       finalAnchors.set(slot.edgeId, rec);
     });
@@ -1054,9 +1780,37 @@ function computeOrthogonalEdgeRoutes(
     if (!anc || anc.ax === undefined || anc.ay === undefined || anc.bx === undefined || anc.by === undefined) {
       continue;
     }
-    const { d, segs } = buildSegmentsForShape(anc.ax, anc.ay, anc.bx, anc.by, meta.shape);
+    const ov = edgeOverrides[edge.id];
+    let d: string;
+    let segs: OrthoSeg[];
+    let points: { x: number; y: number }[];
+    if (ov?.waypoints && ov.waypoints.length > 0) {
+      points = syncWaypointsWithAnchors(
+        ov.waypoints,
+        meta.sideA,
+        { x: anc.ax, y: anc.ay },
+        meta.sideB,
+        { x: anc.bx, y: anc.by }
+      );
+      d = buildRoundedPolylinePath(points, 10);
+      segs = pointsToSegments(points);
+    } else {
+      const built = buildSegmentsForShape(
+        anc.ax,
+        anc.ay,
+        anc.bx,
+        anc.by,
+        meta.shape,
+        meta.railCoord
+      );
+      d = built.d;
+      segs = built.segs;
+      points = segsToPoints(segs, anc.ax, anc.ay, anc.bx, anc.by);
+    }
+
     let lx = Math.round((anc.ax + anc.bx) / 2);
     let ly = Math.round((anc.ay + anc.by) / 2);
+    let centerAvoidBox: RectBox | undefined;
     let sourceLabelPos: { x: number; y: number } | undefined;
     let targetLabelPos: { x: number; y: number } | undefined;
 
@@ -1073,6 +1827,7 @@ function computeOrthogonalEdgeRoutes(
       );
       lx = centerPos.lx;
       ly = centerPos.ly;
+      centerAvoidBox = centerPos.box;
       placedLabels.push(centerPos.box);
     }
 
@@ -1106,6 +1861,8 @@ function computeOrthogonalEdgeRoutes(
       placedLabels.push(posB.box);
     }
 
+    const handles = buildHandlesForEdge(segs, meta.shape, meta.sideA, meta.sideB, centerAvoidBox);
+
     routes.set(edge.id, {
       ax: anc.ax,
       ay: anc.ay,
@@ -1113,6 +1870,15 @@ function computeOrthogonalEdgeRoutes(
       by: anc.by,
       lx,
       ly,
+      shape: meta.shape,
+      sideA: meta.sideA,
+      sideB: meta.sideB,
+      startOffset: anc.startOffset,
+      endOffset: anc.endOffset,
+      railCoord: meta.railCoord,
+      points,
+      isCustom: meta.isCustom,
+      handles,
       sourceLabelPos,
       targetLabelPos,
       d,
@@ -1141,6 +1907,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   const [showIsolated, setShowIsolated] = useState(true);
   const [showGhostNodes, setShowGhostNodes] = useState(true);
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [edgeOverrides, setEdgeOverrides] = useState<Record<string, GraphEdgeRouteOverride>>({});
   const [hasCustomPos, setHasCustomPos] = useState(false);
 
   const [layoutStore, setLayoutStore] = useState<BookGraphLayoutStore>({ snapshots: [] });
@@ -1171,8 +1938,21 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const savedFlashTimerRef = useRef<number | null>(null);
   const dragRef = useRef<{
-    kind: 'pan' | 'node';
+    kind: 'pan' | 'node' | 'edge-rail' | 'edge-port';
     nodeId?: string;
+    edgeId?: string;
+    railAxis?: 'x' | 'y';
+    railShape?: GraphEdgeRouteShape;
+    railSegIdx?: number;
+    railOrigPts?: { x: number; y: number }[];
+    railOrigSideA?: NodeSide;
+    railOrigSideB?: NodeSide;
+    railOrigStartOffset?: number;
+    railOrigEndOffset?: number;
+    railSourceId?: string;
+    railTargetId?: string;
+    portEnd?: 'source' | 'target';
+    portNodeId?: string;
     startClientX: number;
     startClientY: number;
     origX: number;
@@ -1605,39 +2385,38 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
         shouldFitIfNoSaved?: boolean;
       }
     ) => {
-      const depsChanged =
-        state.layoutMode !== options.currentMode ||
-        state.relationFilter !== options.currentFilter ||
-        state.showIsolated !== options.currentIsolated ||
-        state.showGhostNodes !== options.currentGhost;
-      if (depsChanged) {
+      const modeChanged = state.layoutMode !== options.currentMode;
+      if (modeChanged) {
         skipNextAutoLayoutRef.current = true;
       }
       setLayoutMode(state.layoutMode);
       setRelationFilter(state.relationFilter);
       setShowIsolated(state.showIsolated);
       setShowGhostNodes(state.showGhostNodes);
+      setEdgeOverrides(sanitizeEdgeOverrides(state.edgeOverrides));
 
       const savedPos = state.positions || {};
       const hasAnySaved = Object.keys(savedPos).length > 0;
-      const autoPos = computeLayout(
-        state.layoutMode,
-        rawGraph.nodes,
-        rawGraph.edges,
-        selectedNodeId
-      );
       if (hasAnySaved) {
-        const merged: Record<string, { x: number; y: number }> = { ...savedPos };
-        for (const n of rawGraph.nodes) {
-          if (!merged[n.id]) {
-            merged[n.id] = autoPos[n.id] || { x: 0, y: 0 };
-          }
-        }
+        const missingNodes = rawGraph.nodes.filter((n) => !savedPos[n.id]);
+        const merged = placeMissingNodesAroundExisting(
+          savedPos,
+          rawGraph.nodes,
+          missingNodes,
+          NODE_W,
+          NODE_H
+        );
         setPositions(merged);
         setZoom(state.zoom);
         setPan(state.pan);
         setHasCustomPos(true);
       } else {
+        const autoPos = computeLayout(
+          state.layoutMode,
+          rawGraph.nodes,
+          rawGraph.edges,
+          selectedNodeId
+        );
         setPositions(autoPos);
         setHasCustomPos(false);
         if (options.shouldFitIfNoSaved) {
@@ -1682,15 +2461,14 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
         currentGhost: showGhostNodes,
       });
     } else {
-      const depsChanged =
-        layoutMode !== 'force' || relationFilter !== 'all' || !showIsolated || !showGhostNodes;
-      if (depsChanged) {
+      if (layoutMode !== 'force') {
         skipNextAutoLayoutRef.current = true;
       }
       setLayoutMode('force');
       setRelationFilter('all');
       setShowIsolated(true);
       setShowGhostNodes(true);
+      setEdgeOverrides({});
       const autoPos = computeLayout('force', rawGraph.nodes, rawGraph.edges, null);
       setPositions(autoPos);
       setHasCustomPos(false);
@@ -1719,7 +2497,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBook?.id]);
 
-  // Recompute auto layout whenever the user manually switches layout mode or visibility filters
+  // Recompute auto layout ONLY when the user explicitly switches layout mode (force/circle/radial).
+  // Toggling visibility filters (showIsolated / showGhostNodes / relationFilter) preserves all saved positions & edge routes!
   const isFirstAutoEffectRef = useRef(true);
   useEffect(() => {
     if (isFirstAutoEffectRef.current) {
@@ -1733,6 +2512,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     if (!activeBook) return;
     const autoPos = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
     setPositions(autoPos);
+    setEdgeOverrides({});
     setHasCustomPos(false);
     dirtyInSessionRef.current = true;
     setHasUnsavedChanges(true);
@@ -1741,24 +2521,23 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     });
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layoutMode, relationFilter, showIsolated, showGhostNodes]);
+  }, [layoutMode]);
 
-  // Also ensure newly added nodes get placed without scrambling existing dragged positions
+  // Place newly revealed or added nodes around the saved cluster WITHOUT scrambling existing positions
   useEffect(() => {
     if (visibleGraph.nodes.length === 0) return;
     setPositions((prev) => {
       const missing = visibleGraph.nodes.filter((n) => !prev[n.id]);
       if (missing.length === 0) return prev;
-      const auto = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
-      const next = { ...prev };
-      for (const n of missing) {
-        next[n.id] = auto[n.id] || { x: 0, y: 0 };
+      if (Object.keys(prev).length === 0) {
+        return computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
       }
-      return next;
+      return placeMissingNodesAroundExisting(prev, visibleGraph.nodes, missing, NODE_W, NODE_H);
     });
   }, [visibleGraph.nodes, visibleGraph.edges, layoutMode, computeLayout, selectedNodeId]);
 
   const buildCurrentLayoutState = useCallback((): GraphLayoutState => {
+    const cleanOverrides = sanitizeEdgeOverrides(edgeOverrides);
     return {
       layoutMode,
       relationFilter,
@@ -1767,9 +2546,20 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       zoom: Number(zoom.toFixed(2)),
       pan: { x: Math.round(pan.x), y: Math.round(pan.y) },
       positions: roundPositions(positions),
+      ...(Object.keys(cleanOverrides).length > 0 ? { edgeOverrides: cleanOverrides } : {}),
       updatedAt: Date.now(),
     };
-  }, [layoutMode, pan.x, pan.y, positions, relationFilter, showGhostNodes, showIsolated, zoom]);
+  }, [
+    edgeOverrides,
+    layoutMode,
+    pan.x,
+    pan.y,
+    positions,
+    relationFilter,
+    showGhostNodes,
+    showIsolated,
+    zoom,
+  ]);
 
   const persistStore = useCallback(
     (next: BookGraphLayoutStore) => {
@@ -1880,6 +2670,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
           zoom: snap.zoom,
           pan: snap.pan,
           positions: snap.positions,
+          ...(snap.edgeOverrides ? { edgeOverrides: snap.edgeOverrides } : {}),
           updatedAt: snap.updatedAt,
         },
         activeSnapshotId: snap.id,
@@ -1961,6 +2752,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
         id: createSnapshotId(),
         name: `${snap.name} 副本`.slice(0, 48),
         positions: roundPositions(snap.positions),
+        ...(snap.edgeOverrides ? { edgeOverrides: sanitizeEdgeOverrides(snap.edgeOverrides) } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -1996,6 +2788,7 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     if (!activeBook) return;
     const fresh = computeLayout(layoutMode, visibleGraph.nodes, visibleGraph.edges, selectedNodeId);
     setPositions(fresh);
+    setEdgeOverrides({});
     setHasCustomPos(false);
     dirtyInSessionRef.current = true;
     setHasUnsavedChanges(true);
@@ -2101,6 +2894,104 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
     };
   };
 
+  const handleEdgeRailPointerDown = (
+    e: React.PointerEvent<SVGGElement>,
+    edge: GraphEdge,
+    route: EdgeRoute,
+    handle: EdgeDragHandle
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    setSelectedEdgeId(edge.id);
+    setSelectedNodeId(null);
+    viewportRef.current?.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      kind: 'edge-rail',
+      edgeId: edge.id,
+      railAxis: handle.axis,
+      railShape: handle.shape,
+      railSegIdx: handle.segIdx,
+      railOrigPts: route.points.map((p) => ({ x: p.x, y: p.y })),
+      railOrigSideA: route.sideA,
+      railOrigSideB: route.sideB,
+      railOrigStartOffset: route.startOffset,
+      railOrigEndOffset: route.endOffset,
+      railSourceId: edge.sourceId,
+      railTargetId: edge.targetId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: handle.x,
+      origY: handle.y,
+      moved: false,
+    };
+  };
+
+  const handleEdgePortPointerDown = (
+    e: React.PointerEvent<SVGCircleElement>,
+    edgeId: string,
+    portEnd: 'source' | 'target',
+    portNodeId: string,
+    px: number,
+    py: number
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    setSelectedEdgeId(edgeId);
+    setSelectedNodeId(null);
+    viewportRef.current?.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      kind: 'edge-port',
+      edgeId,
+      portEnd,
+      portNodeId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: px,
+      origY: py,
+      moved: false,
+    };
+  };
+
+  const handleResetEdgeRoute = useCallback(
+    (edgeId: string) => {
+      setEdgeOverrides((prev) => {
+        if (!(edgeId in prev)) return prev;
+        const next = { ...prev };
+        delete next[edgeId];
+        return next;
+      });
+      dirtyInSessionRef.current = true;
+      setHasUnsavedChanges(true);
+      showToast('已恢复该连线自动路由');
+    },
+    [showToast]
+  );
+
+  const handleSetEdgeShape = useCallback(
+    (edge: GraphEdge, shape: GraphEdgeRouteShape) => {
+      const pa = positions[edge.sourceId];
+      const pb = positions[edge.targetId];
+      if (!pa || !pb) return;
+      const defaults = getSidePairForShape(pb.x - pa.x, pb.y - pa.y, shape);
+      setEdgeOverrides((prev) => {
+        const cur = prev[edge.id] || {};
+        return {
+          ...prev,
+          [edge.id]: {
+            shape,
+            sideA: defaults.sideA,
+            sideB: defaults.sideB,
+            ...(cur.startOffset !== undefined ? { startOffset: cur.startOffset } : {}),
+            ...(cur.endOffset !== undefined ? { endOffset: cur.endOffset } : {}),
+          },
+        };
+      });
+      dirtyInSessionRef.current = true;
+      setHasUnsavedChanges(true);
+    },
+    [positions]
+  );
+
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
@@ -2117,6 +3008,102 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
         ...prev,
         [drag.nodeId!]: { x: nextX, y: nextY },
       }));
+    } else if (
+      drag.kind === 'edge-rail' &&
+      drag.edgeId &&
+      drag.railAxis &&
+      drag.railShape &&
+      drag.railOrigPts &&
+      drag.railSegIdx !== undefined &&
+      drag.railSourceId &&
+      drag.railTargetId &&
+      drag.railOrigSideA &&
+      drag.railOrigSideB
+    ) {
+      const posA = positions[drag.railSourceId];
+      const posB = positions[drag.railTargetId];
+      if (!posA || !posB) return;
+      const newCoord = Math.round(
+        drag.railAxis === 'x' ? drag.origX + dx / zoom : drag.origY + dy / zoom
+      );
+      const result = dragOrthogonalSegment({
+        origPts: drag.railOrigPts,
+        origSegIdx: drag.railSegIdx,
+        dragAxis: drag.railAxis,
+        newCoord,
+        posA,
+        posB,
+        origSideA: drag.railOrigSideA,
+        origSideB: drag.railOrigSideB,
+        origStartOffset: drag.railOrigStartOffset ?? 0,
+        origEndOffset: drag.railOrigEndOffset ?? 0,
+        w: NODE_W,
+        h: NODE_H,
+      });
+      setEdgeOverrides((prev) => ({
+        ...prev,
+        [drag.edgeId!]: {
+          shape: drag.railShape,
+          sideA: result.sideA,
+          sideB: result.sideB,
+          startOffset: result.startOffset,
+          endOffset: result.endOffset,
+          waypoints: result.waypoints,
+        },
+      }));
+    } else if (drag.kind === 'edge-port' && drag.edgeId && drag.portEnd && drag.portNodeId) {
+      const nodePos = positions[drag.portNodeId];
+      if (!nodePos) return;
+      const wx = drag.origX + dx / zoom;
+      const wy = drag.origY + dy / zoom;
+      const snapped = snapWorldPointToCardSide(wx, wy, nodePos, NODE_W, NODE_H);
+      const newPt = getPortPoint(nodePos, snapped.side, snapped.offset, NODE_W, NODE_H);
+      setEdgeOverrides((prev) => {
+        const cur = prev[drag.edgeId!] || {};
+        const isSource = drag.portEnd === 'source';
+        const prevSide = isSource ? cur.sideA : cur.sideB;
+        const sideChangedOrient =
+          prevSide !== undefined &&
+          (prevSide === 'left' || prevSide === 'right') !==
+            (snapped.side === 'left' || snapped.side === 'right');
+
+        let nextWaypoints = cur.waypoints ? cur.waypoints.map((p) => ({ ...p })) : undefined;
+        if (nextWaypoints && nextWaypoints.length > 0 && sideChangedOrient) {
+          // Preserve the user's far rails by inserting an orthogonal corner next to the new port side
+          const newHorz = snapped.side === 'left' || snapped.side === 'right';
+          if (isSource) {
+            const first = nextWaypoints[0];
+            nextWaypoints = [
+              newHorz ? { x: first.x, y: newPt.y } : { x: newPt.x, y: first.y },
+              ...nextWaypoints,
+            ];
+          } else {
+            const last = nextWaypoints[nextWaypoints.length - 1];
+            nextWaypoints = [
+              ...nextWaypoints,
+              newHorz ? { x: last.x, y: newPt.y } : { x: newPt.x, y: last.y },
+            ];
+          }
+          nextWaypoints = cleanOrthogonalPoints(nextWaypoints);
+        }
+
+        return {
+          ...prev,
+          [drag.edgeId!]: isSource
+            ? {
+                ...cur,
+                sideA: snapped.side,
+                startOffset: snapped.offset,
+                ...(nextWaypoints ? { waypoints: nextWaypoints } : {}),
+              }
+            : {
+                ...cur,
+                sideB: snapped.side,
+                endOffset: snapped.offset,
+                ...(nextWaypoints ? { waypoints: nextWaypoints } : {}),
+              },
+        };
+      });
     }
   };
 
@@ -2136,6 +3123,11 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
       } else {
         setSelectedNodeId((prev) => (prev === drag.nodeId ? null : drag.nodeId!));
         setSelectedEdgeId(null);
+      }
+    } else if (drag.kind === 'edge-rail' || drag.kind === 'edge-port') {
+      if (drag.moved && activeBook) {
+        dirtyInSessionRef.current = true;
+        setHasUnsavedChanges(true);
       }
     } else if (drag.kind === 'pan' && !drag.moved) {
       setSelectedNodeId(null);
@@ -2165,8 +3157,8 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
   };
 
   const edgeRoutes = useMemo(
-    () => computeOrthogonalEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H),
-    [visibleGraph.edges, positions]
+    () => computeOrthogonalEdgeRoutes(visibleGraph.edges, positions, NODE_W, NODE_H, edgeOverrides),
+    [visibleGraph.edges, positions, edgeOverrides]
   );
 
   const handleExportSvg = () => {
@@ -2925,6 +3917,12 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                         setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
                         setSelectedNodeId(null);
                       }}
+                      onDoubleClick={(ev) => {
+                        ev.stopPropagation();
+                        if (edgeOverrides[edge.id]) {
+                          handleResetEdgeRoute(edge.id);
+                        }
+                      }}
                       className="cursor-pointer transition-opacity duration-150"
                       style={{ opacity: isDimmed ? 0.14 : 1 }}
                     >
@@ -3111,6 +4109,112 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                           </g>
                         );
                       })()}
+
+                      {/* Draggable orthogonal segment handles (shown on hover or select) */}
+                      {(isEdgeSelected || isEdgeHovered) &&
+                        route.handles.map((h, hIdx) => {
+                          const isVertMove = h.axis === 'y';
+                          return (
+                            <g
+                              key={`rh-${hIdx}`}
+                              transform={`translate(${h.x}, ${h.y})`}
+                              onPointerDown={(ev) => handleEdgeRailPointerDown(ev, edge, route, h)}
+                              className={isVertMove ? 'cursor-ns-resize' : 'cursor-ew-resize'}
+                            >
+                              <title>
+                                {isVertMove
+                                  ? '上下拖动调节该横线段位置（双击连线恢复自动）'
+                                  : '左右拖动调节该竖线段位置（双击连线恢复自动）'}
+                              </title>
+                              {/* Wide invisible touch target */}
+                              <circle cx={0} cy={0} r={12} fill="transparent" />
+                              {/* Subtle pill handle */}
+                              <rect
+                                x={isVertMove ? -9 : -4.5}
+                                y={isVertMove ? -4.5 : -9}
+                                width={isVertMove ? 18 : 9}
+                                height={isVertMove ? 9 : 18}
+                                rx={4.5}
+                                className="fill-white dark:fill-slate-900 shadow-sm"
+                                stroke={edge.color}
+                                strokeWidth={1.35}
+                              />
+                              <line
+                                x1={isVertMove ? -4 : 0}
+                                y1={isVertMove ? 0 : -4}
+                                x2={isVertMove ? 4 : 0}
+                                y2={isVertMove ? 0 : 4}
+                                stroke={edge.color}
+                                strokeWidth={1.2}
+                                strokeLinecap="round"
+                              />
+                            </g>
+                          );
+                        })}
+
+                      {/* Draggable endpoint port handles when edge is selected */}
+                      {isEdgeSelected && (
+                        <>
+                          <circle
+                            cx={route.ax}
+                            cy={route.ay}
+                            r={8}
+                            fill="transparent"
+                            className="cursor-grab active:cursor-grabbing"
+                            onPointerDown={(ev) =>
+                              handleEdgePortPointerDown(
+                                ev,
+                                edge.id,
+                                'source',
+                                edge.sourceId,
+                                route.ax,
+                                route.ay
+                              )
+                            }
+                          >
+                            <title>拖动可沿卡片边缘移动或切换出线边</title>
+                          </circle>
+                          <circle
+                            cx={route.ax}
+                            cy={route.ay}
+                            r={5}
+                            fill="none"
+                            stroke={edge.color}
+                            strokeWidth={1.2}
+                            strokeDasharray="2 1.5"
+                            className="pointer-events-none"
+                          />
+                          <circle
+                            cx={route.bx}
+                            cy={route.by}
+                            r={8}
+                            fill="transparent"
+                            className="cursor-grab active:cursor-grabbing"
+                            onPointerDown={(ev) =>
+                              handleEdgePortPointerDown(
+                                ev,
+                                edge.id,
+                                'target',
+                                edge.targetId,
+                                route.bx,
+                                route.by
+                              )
+                            }
+                          >
+                            <title>拖动可沿卡片边缘移动或切换出线边</title>
+                          </circle>
+                          <circle
+                            cx={route.bx}
+                            cy={route.by}
+                            r={5}
+                            fill="none"
+                            stroke={edge.color}
+                            strokeWidth={1.2}
+                            strokeDasharray="2 1.5"
+                            className="pointer-events-none"
+                          />
+                        </>
+                      )}
                     </g>
                   );
                 })}
@@ -3563,6 +4667,59 @@ export const CharacterGraphBoard: React.FC<CharacterGraphBoardProps> = ({
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+                  {/* Manual Leader Line Routing Controls */}
+                  {(() => {
+                    const hasOv = Boolean(edgeOverrides[selectedEdge.id]);
+                    const activeRoute = edgeRoutes.get(selectedEdge.id);
+                    const shapes: { key: GraphEdgeRouteShape; label: string }[] = [
+                      { key: 'HZ', label: '横-竖-横' },
+                      { key: 'VZ', label: '竖-横-竖' },
+                      { key: 'LHV', label: '横-竖折' },
+                      { key: 'LVH', label: '竖-横折' },
+                    ];
+                    return (
+                      <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/50 border border-slate-200/75 dark:border-slate-700/75 p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            引导线调整
+                          </span>
+                          {hasOv && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetEdgeRoute(selectedEdge.id)}
+                              className="inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>恢复自动</span>
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {shapes.map((opt) => {
+                            const isActiveShape = hasOv && activeRoute?.shape === opt.key;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                onClick={() => handleSetEdgeShape(selectedEdge, opt.key)}
+                                className={`h-6 rounded-md text-[10.5px] font-medium border transition-colors ${
+                                  isActiveShape
+                                    ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-indigo-300'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[10.5px] text-slate-400 leading-snug">
+                          拖动线上的小滑块可微调折线位置，拖动两端虚圈可切换或沿卡片边移动连线端点。
+                        </p>
+                      </div>
+                    );
+                  })()}
+
                   {(selectedEdge.sourceEndInferred || selectedEdge.targetEndInferred) && (
                     <div className="rounded-xl bg-indigo-50/70 dark:bg-indigo-950/35 border border-indigo-200/70 dark:border-indigo-900/70 px-3 py-2 text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed">
                       当前仅一侧人物卡录入了关系，图上虚框标签为自动补全的对端称谓（

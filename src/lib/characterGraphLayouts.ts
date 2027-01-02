@@ -8,6 +8,23 @@ export interface GraphNodePosition {
   y: number;
 }
 
+export type GraphNodeSide = 'left' | 'right' | 'top' | 'bottom';
+export type GraphEdgeRouteShape = 'HZ' | 'VZ' | 'LHV' | 'LVH';
+
+export interface GraphEdgeRouteOverride {
+  shape?: GraphEdgeRouteShape;
+  sideA?: GraphNodeSide;
+  sideB?: GraphNodeSide;
+  /** World-space coordinate for the middle orthogonal rail (X for vertical rail, Y for horizontal rail). */
+  railCoord?: number;
+  /** Offset along source node side from side center (px). */
+  startOffset?: number;
+  /** Offset along target node side from side center (px). */
+  endOffset?: number;
+  /** Explicit interior orthogonal bend points (world coords) for independent per-segment dragging. */
+  waypoints?: GraphNodePosition[];
+}
+
 export interface GraphLayoutState {
   layoutMode: GraphLayoutMode;
   relationFilter: string;
@@ -16,6 +33,7 @@ export interface GraphLayoutState {
   zoom: number;
   pan: { x: number; y: number };
   positions: Record<string, GraphNodePosition>;
+  edgeOverrides?: Record<string, GraphEdgeRouteOverride>;
   updatedAt: number;
 }
 
@@ -56,10 +74,63 @@ function sanitizePositions(raw: unknown): Record<string, GraphNodePosition> {
   return out;
 }
 
+function isValidSide(val: unknown): val is GraphNodeSide {
+  return val === 'left' || val === 'right' || val === 'top' || val === 'bottom';
+}
+
+function isValidRouteShape(val: unknown): val is GraphEdgeRouteShape {
+  return val === 'HZ' || val === 'VZ' || val === 'LHV' || val === 'LVH';
+}
+
+export function sanitizeEdgeOverrides(raw: unknown): Record<string, GraphEdgeRouteOverride> {
+  const out: Record<string, GraphEdgeRouteOverride> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [edgeId, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!edgeId || !val || typeof val !== 'object') continue;
+    const rec = val as Record<string, unknown>;
+    const clean: GraphEdgeRouteOverride = {};
+    if (isValidRouteShape(rec.shape)) clean.shape = rec.shape;
+    if (isValidSide(rec.sideA)) clean.sideA = rec.sideA;
+    if (isValidSide(rec.sideB)) clean.sideB = rec.sideB;
+    if (typeof rec.railCoord === 'number' && Number.isFinite(rec.railCoord)) {
+      clean.railCoord = Math.round(rec.railCoord);
+    }
+    if (typeof rec.startOffset === 'number' && Number.isFinite(rec.startOffset)) {
+      clean.startOffset = Math.round(Math.max(-90, Math.min(90, rec.startOffset)));
+    }
+    if (typeof rec.endOffset === 'number' && Number.isFinite(rec.endOffset)) {
+      clean.endOffset = Math.round(Math.max(-90, Math.min(90, rec.endOffset)));
+    }
+    if (Array.isArray(rec.waypoints)) {
+      const pts: GraphNodePosition[] = [];
+      for (const wp of rec.waypoints.slice(0, 12)) {
+        if (!wp || typeof wp !== 'object') continue;
+        const wRec = wp as Record<string, unknown>;
+        if (
+          typeof wRec.x === 'number' &&
+          Number.isFinite(wRec.x) &&
+          typeof wRec.y === 'number' &&
+          Number.isFinite(wRec.y)
+        ) {
+          pts.push({ x: Math.round(wRec.x), y: Math.round(wRec.y) });
+        }
+      }
+      if (pts.length > 0) {
+        clean.waypoints = pts;
+      }
+    }
+    if (Object.keys(clean).length > 0) {
+      out[edgeId] = clean;
+    }
+  }
+  return out;
+}
+
 function sanitizeLayoutState(raw: unknown): GraphLayoutState | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
   const positions = sanitizePositions(obj.positions);
+  const edgeOverrides = sanitizeEdgeOverrides(obj.edgeOverrides);
   const panObj = (obj.pan && typeof obj.pan === 'object' ? obj.pan : {}) as Record<string, unknown>;
   const zoom =
     typeof obj.zoom === 'number' && Number.isFinite(obj.zoom)
@@ -79,6 +150,7 @@ function sanitizeLayoutState(raw: unknown): GraphLayoutState | undefined {
     zoom,
     pan: { x: panX, y: panY },
     positions,
+    ...(Object.keys(edgeOverrides).length > 0 ? { edgeOverrides } : {}),
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : Date.now(),
   };
